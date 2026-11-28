@@ -14,6 +14,7 @@ import { parseCompanionDeviceInfo, type CompanionDeviceInfo } from '../shared/co
 import { app, BrowserWindow, ipcMain, shell, dialog, nativeImage, nativeTheme, clipboard, screen, safeStorage, powerMonitor, protocol, session, globalShortcut, Menu, Tray, type MenuItemConstructorOptions } from 'electron'
 import { join, basename, extname } from 'path'
 import { NotchController } from './services/notchController'
+import { createAppQuitHandler } from './appQuit'
 import { installFixedWindowZoom } from './fixedWindowZoom'
 import { readFile, writeFile, mkdtemp, rm, access, mkdir, stat } from 'fs/promises'
 import { existsSync, readFileSync } from 'fs'
@@ -949,7 +950,7 @@ let lyricsOnlineEnabled = false
 let lyricsLrclibBaseUrl = LRCLIB_OFFICIAL_BASE_URL
 let memoryDiagnosticsService: MemoryDiagnosticsService | null = null
 let libraryDiagnosticsService: LibraryDiagnosticsService | null = null
-let isAppQuitting = false
+const appQuit = createAppQuitHandler(() => providerPlaybackService.shutdown(), () => app.quit())
 
 function getLibraryRootKindCounts(): Record<string, number> {
   const counts: Record<string, number> = {
@@ -1059,7 +1060,7 @@ function getMemoryDiagnosticsWindowRoleSummary(): Record<string, unknown> {
 }
 
 function sendToWindow(window: BrowserWindow | null, channel: string, ...args: unknown[]): boolean {
-  if (isAppQuitting || !window || window.isDestroyed() || window.webContents.isDestroyed()) {
+  if (appQuit.isQuitting || !window || window.isDestroyed() || window.webContents.isDestroyed()) {
     return false
   }
 
@@ -1973,8 +1974,10 @@ function queueAssociatedOpenFiles(paths: string[]): void {
   flushAssociatedOpenFiles()
 }
 
-function focusMainWindow(): void {
+function focusOrCreateMainWindow(): void {
+  if (appQuit.isQuitting) return
   if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
     return
   }
   if (mainWindow.isMinimized()) {
@@ -1982,14 +1985,6 @@ function focusMainWindow(): void {
   }
   mainWindow.show()
   mainWindow.focus()
-}
-
-function focusOrCreateMainWindow(): void {
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    createWindow()
-    return
-  }
-  focusMainWindow()
 }
 
 function getMiniWindowState(): MiniPlayerWindowState {
@@ -2035,6 +2030,7 @@ function hideMainWindowToTray(): void {
 }
 
 function toggleMainWindowFromTray(): void {
+  if (appQuit.isQuitting) return
   if (isMainWindowPresented()) {
     hideMainWindowToTray()
     return
@@ -2044,6 +2040,7 @@ function toggleMainWindowFromTray(): void {
 }
 
 function sendTrayRendererCommand(command: TrayRendererCommand, showMainWindow = false): void {
+  if (appQuit.isQuitting) return
   if (showMainWindow) {
     focusOrCreateMainWindow()
   }
@@ -2275,10 +2272,7 @@ function createNativeTrayMenu(model: ReturnType<typeof buildTrayMenuModel>): Ele
     },
     {
       label: 'Quit Astra',
-      click: () => {
-        isAppQuitting = true
-        app.quit()
-      },
+      click: () => app.quit(),
     },
   ]
 
@@ -3725,6 +3719,7 @@ function normalizeLyricsImportFormat(rawFormat: unknown): LyricsFormat {
 }
 
 async function createScopePopoutWindow(scope: ScopeKind): Promise<void> {
+  if (appQuit.isQuitting) return
   const existing = getScopePopoutWindow(scope)
   if (existing) {
     if (existing.isMinimized()) {
@@ -3768,7 +3763,7 @@ async function createScopePopoutWindow(scope: ScopeKind): Promise<void> {
   })
 
   scopeWindow.on('ready-to-show', () => {
-    scopeWindow.show()
+    if (!appQuit.isQuitting) scopeWindow.show()
   })
 
   scopeWindow.on('closed', () => {
@@ -3958,20 +3953,20 @@ function broadcastLyricsPopoutWindowState(): void {
 }
 
 function broadcastLocalApiStatus(): void {
-  if (isAppQuitting) return
+  if (appQuit.isQuitting) return
   const payload = localApiService.getStatus()
   sendToWindow(mainWindow, 'local-api:status', payload)
 }
 
 function broadcastPhoneRemoteStatus(): void {
-  if (isAppQuitting) return
+  if (appQuit.isQuitting) return
   const payload = phoneRemoteService.getStatus()
   sendToWindow(mainWindow, 'phone-remote:status', payload)
   refreshTrayMenu()
 }
 
 function broadcastParallaxStatus(): void {
-  if (isAppQuitting) return
+  if (appQuit.isQuitting) return
   const payload = parallaxService.getStatus()
   sendToWindow(mainWindow, 'parallax:status', payload)
 }
@@ -5173,6 +5168,7 @@ function schedulePersistLyricsPopoutWindowPrefs(): void {
 }
 
 async function createMiniPlayerWindow(): Promise<void> {
+  if (appQuit.isQuitting) return
   if (miniWindow && !miniWindow.isDestroyed()) {
     if (miniWindow.isMinimized()) {
       miniWindow.restore()
@@ -5183,6 +5179,7 @@ async function createMiniPlayerWindow(): Promise<void> {
   }
 
   const prefs = miniWindowPrefs ?? await loadMiniWindowPrefs()
+  if (appQuit.isQuitting) return
   miniWindowPrefs = prefs
 
   miniWindow = new BrowserWindow({
@@ -5223,7 +5220,7 @@ async function createMiniPlayerWindow(): Promise<void> {
   })
 
   miniWindow.on('ready-to-show', () => {
-    miniWindow?.show()
+    if (!appQuit.isQuitting) miniWindow?.show()
   })
 
   miniWindow.on('move', schedulePersistMiniWindowPrefs)
@@ -5269,6 +5266,7 @@ async function createMiniPlayerWindow(): Promise<void> {
 }
 
 async function createLyricsPopoutWindow(): Promise<void> {
+  if (appQuit.isQuitting) return
   if (lyricsPopoutWindow && !lyricsPopoutWindow.isDestroyed()) {
     if (lyricsPopoutWindow.isMinimized()) {
       lyricsPopoutWindow.restore()
@@ -5279,6 +5277,7 @@ async function createLyricsPopoutWindow(): Promise<void> {
   }
 
   const prefs = lyricsPopoutWindowPrefs ?? await loadLyricsPopoutWindowPrefs()
+  if (appQuit.isQuitting) return
   lyricsPopoutWindowPrefs = prefs
 
   lyricsPopoutWindow = new BrowserWindow({
@@ -5310,7 +5309,7 @@ async function createLyricsPopoutWindow(): Promise<void> {
   installFixedWindowZoom(lyricsPopoutWindow.webContents)
 
   lyricsPopoutWindow.on('ready-to-show', () => {
-    lyricsPopoutWindow?.show()
+    if (!appQuit.isQuitting) lyricsPopoutWindow?.show()
   })
 
   lyricsPopoutWindow.on('move', schedulePersistLyricsPopoutWindowPrefs)
@@ -5415,7 +5414,7 @@ function createWindow(): void {
   }
 
   mainWindow.on('ready-to-show', () => {
-    mainWindow?.show()
+    if (!appQuit.isQuitting) mainWindow?.show()
   })
 
   mainWindow.on('app-command', (event, command) => {
@@ -5434,7 +5433,7 @@ function createWindow(): void {
   mainWindow.on('close', (event) => {
     const disposition = resolveMainWindowCloseDisposition({
       closeToTray: desktopIntegrationPrefs.closeToTray,
-      isAppQuitting,
+      isAppQuitting: appQuit.isQuitting,
       trayAvailable: isTrayAvailable(),
     })
     if (disposition === 'hide-to-tray') {
@@ -6008,6 +6007,7 @@ function registerArtworkProtocolHandler(): void {
 }
 
 app.on('second-instance', (_event, commandLine) => {
+  if (appQuit.isQuitting) return
   queueAssociatedOpenFiles(parseAssociatedOpenPathsFromArgv(commandLine))
   if (app.isReady()) {
     focusOrCreateMainWindow()
@@ -6016,6 +6016,7 @@ app.on('second-instance', (_event, commandLine) => {
 
 app.on('open-file', (event, filePath) => {
   event.preventDefault()
+  if (appQuit.isQuitting) return
 
   const normalizedPath = normalizeAssociatedOpenPath(filePath)
   if (normalizedPath) {
@@ -6111,7 +6112,7 @@ app.whenReady().then(async () => {
   lyricsPopoutWindowPrefs = await loadLyricsPopoutWindowPrefs()
   desktopIntegrationPrefs = await loadDesktopIntegrationPrefs()
   notchController = new NotchController({
-    getMainWindow: () => mainWindow,
+    getMainWindow: () => appQuit.isQuitting ? null : mainWindow,
     openAstra: focusOrCreateMainWindow,
     sendCommand: sendMiniPlayerCommand,
     preload: join(__dirname, '../preload/index.js'),
@@ -6179,6 +6180,7 @@ app.whenReady().then(async () => {
   refreshSubsonicStatusCache(false)
   refreshJellyfinStatusCache(false)
 
+  if (appQuit.isQuitting) return
   createWindow()
   syncAppTrayLifecycle()
   broadcastSubsonicStatus()
@@ -6216,13 +6218,7 @@ app.whenReady().then(async () => {
   scheduleGenreMetadataBackfillMigration()
   scheduleReplayGainBackfillMigration()
 
-  app.on('activate', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) {
-      createWindow()
-    } else {
-      focusMainWindow()
-    }
-  })
+  app.on('activate', focusOrCreateMainWindow)
 })
 
 app.on('window-all-closed', () => {
@@ -6231,47 +6227,20 @@ app.on('window-all-closed', () => {
   }
 })
 
-let providerPlaybackQuitPending = false
-let providerPlaybackQuitReady = false
-app.on('before-quit', (event) => {
+app.on('before-quit', appQuit.beforeQuit)
+
+app.once('will-quit', () => {
   stratumConnections.close()
   stratumLinkEstimates.flush()
   providerStateSync.close()
   remotePlaylists.close()
-  if (!providerPlaybackQuitReady) {
-    event.preventDefault()
-    if (!providerPlaybackQuitPending) {
-      providerPlaybackQuitPending = true
-      const deadline = setTimeout(() => { providerPlaybackQuitReady = true; app.quit() }, 1500)
-      void providerPlaybackService.shutdown().finally(() => {
-        if (providerPlaybackQuitReady) return
-        clearTimeout(deadline)
-        providerPlaybackQuitReady = true
-        app.quit()
-      })
-    }
-    return
-  }
   if (plexSyncTimer) clearInterval(plexSyncTimer)
   plexSources.dispose()
-  isAppQuitting = true
   progressiveStartupControllers.cancelAll()
   void nativeStratum.close().finally(() => stratumAudioCache?.close()).finally(() => remoteAudioCache?.close())
   notchController?.dispose()
   destroyAppTray()
   globalInputShortcutService.clear()
-  if (mainWindowPersistTimer !== null) {
-    clearTimeout(mainWindowPersistTimer)
-    mainWindowPersistTimer = null
-  }
-  if (miniWindowPersistTimer !== null) {
-    clearTimeout(miniWindowPersistTimer)
-    miniWindowPersistTimer = null
-  }
-  if (lyricsPopoutWindowPersistTimer !== null) {
-    clearTimeout(lyricsPopoutWindowPersistTimer)
-    lyricsPopoutWindowPersistTimer = null
-  }
   if (audioMetadataBackfillTimer !== null) {
     clearTimeout(audioMetadataBackfillTimer)
     audioMetadataBackfillTimer = null
@@ -6301,10 +6270,6 @@ app.on('before-quit', (event) => {
     clearInterval(jellyfinSyncTimer)
     jellyfinSyncTimer = null
   }
-  void persistMainWindowPrefs()
-  void persistMiniWindowPrefs()
-  void persistLyricsPopoutWindowPrefs()
-  closeAllScopePopoutWindows()
   void memoryDiagnosticsService?.shutdown()
   void libraryDiagnosticsService?.shutdown()
   void localApiService.stop()
