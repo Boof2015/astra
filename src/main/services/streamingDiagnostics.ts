@@ -1,4 +1,6 @@
 import type { AudioTransferEvent } from './automaticStreamingQuality.ts'
+import { StratumNetworkError } from './stratumNetwork.ts'
+import { StratumProofError } from './stratumProofTransport.ts'
 import type { DiagnosticSegmentQuality, StreamingDiagnosticSegment, StreamingDiagnosticsSession } from '../../types/streamingDiagnostics.ts'
 
 export const STREAMING_DIAGNOSTIC_SEGMENT_LIMIT = 256
@@ -22,6 +24,7 @@ export class StratumSegmentDiagnostics {
     this.pending = { segment, started }
     let transferStarted: number | null = null
     let receivedAt = started
+    let stage: NonNullable<StreamingDiagnosticSegment['failureStage']> = 'acquire'
     return {
       observe: (event: AudioTransferEvent) => {
         if (event.phase === 'start') {
@@ -37,6 +40,7 @@ export class StratumSegmentDiagnostics {
         if (quality) segment.quality = quality
         if (localCacheHit !== undefined) segment.localCacheHit = localCacheHit
         segment.state = 'received'
+        stage = 'cache-read'
         segment.payloadBytes = payloadBytes
         segment.serverCacheHit = cacheHit
         receivedAt = this.now()
@@ -45,15 +49,21 @@ export class StratumSegmentDiagnostics {
       },
       // A retained interval may wait minutes for PCM capacity. That wait is
       // neither network nor decoder work.
-      decoding: () => { receivedAt = this.now() },
+      decoding: () => { stage = 'decode'; receivedAt = this.now() },
       decoded: () => {
         segment.state = 'decoded'
         segment.decodeMs = Math.max(0, this.now() - receivedAt)
         segment.elapsedMs += segment.decodeMs
         if (this.pending?.segment === segment) this.pending = null
       },
-      failed: (cancelled: boolean) => {
+      failed: (cancelled: boolean, error?: unknown) => {
+        if (segment.state === 'cancelled' || segment.state === 'failed') return
         segment.state = cancelled ? 'cancelled' : 'failed'
+        if (!cancelled) {
+          segment.failureStage = stage
+          if (error instanceof StratumProofError) segment.httpStatus = error.status
+          if (error instanceof StratumNetworkError) segment.networkFailure = error.kind
+        }
         segment.elapsedMs = Math.max(0, this.now() - started)
         if (this.pending?.segment === segment) this.pending = null
       }

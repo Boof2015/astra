@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { RemoteAudioCache, remoteAudioCacheKey, type RemoteAudioSource, type RemoteAudioLease } from './remoteAudioCache.ts'
-import { isStratumRefusal } from './stratumProofTransport.ts'
+import { isStratumRefusal, StratumProofError } from './stratumProofTransport.ts'
+import { StratumNetworkError } from './stratumNetwork.ts'
 import { StratumProofClient, parseStratumSegment, type StratumProofAuthentication, type StratumProofPlayback,
   type StratumProofSource, type StratumProofQuality, type StratumProofSegment } from './stratumProofClient.ts'
 import type { AudioTransferEvent } from './automaticStreamingQuality.ts'
@@ -85,10 +86,11 @@ export class StratumCachedPlayback {
   readonly analysisKey: string
   readonly analysis: RemoteAudioAnalysis | null
   private readonly client: StratumProofClient
+  private readonly preparation = new AbortController()
   private remote: Promise<StratumProofPlayback> | null
   private readonly leases = new Map<string, RemoteAudioLease>()
   private readonly available = new Map<number, Set<StratumProofQuality>>()
-  private readonly requests = new Set<Promise<unknown>>()
+  private readonly requests = new Map<Promise<unknown>, AbortSignal>()
   private closed = false
   private remoteRelease: Promise<void> | null = null
 
@@ -166,6 +168,7 @@ export class StratumCachedPlayback {
       // An interval nobody reads any more stops competing for the link at once;
       // a refusal keeps its safe type so callers do not retry it.
       releaseGraceMs: 0, refusal: error => isStratumRefusal(error) ? error : null,
+      finalNetworkError: error => error instanceof StratumProofError || error instanceof StratumNetworkError ? error : null,
       // Automatic quality retries a failed interval at a cheaper representation itself.
       ...(this.options.profile.startsWith('automatic') ? { retries: 0 } : {}) }
   }
@@ -180,8 +183,20 @@ export class StratumCachedPlayback {
   }
 
   private async remotePlayback(signal: AbortSignal): Promise<StratumProofPlayback> {
-    this.remote ??= this.client.open(this.options.track, signal, isStratumQuality(this.options.profile) ? this.options.profile : undefined)
-    const playback = await this.remote
+    signal.throwIfAborted()
+    // On a partial-cache replay, the first cache miss opens Sidecar lazily.
+    // A quality downgrade or abandoned upgrade cancels just that interval.
+    // releaseRemote closes the shared handle once its pending readers settle.
+    const opening = this.remote ??= this.client.open(this.options.track, this.preparation.signal,
+      isStratumQuality(this.options.profile) ? this.options.profile : undefined)
+    let playback: StratumProofPlayback
+    try {
+      playback = await opening
+    } catch (error) {
+      if (this.remote === opening && !isStratumRefusal(error)) this.remote = null
+      throw error
+    }
+    signal.throwIfAborted()
     if (JSON.stringify(playback.source) !== JSON.stringify(this.playback.source)) {
       throw new Error('The Stratum source audio changed. Clear the streaming cache and retry.')
     }
@@ -205,7 +220,7 @@ export class StratumCachedPlayback {
         const response = await this.client.segmentResponse(playback, start, this.frames(start), quality, requestSignal, observe)
         return new Response(new Uint8Array(response.bytes), { headers: { 'Content-Type': packetType } })
       })()
-      this.requests.add(task)
+      this.requests.set(task, requestSignal)
       void task.finally(() => this.requests.delete(task)).catch(() => {})
       return task
     })
@@ -321,8 +336,23 @@ export class StratumCachedPlayback {
   }
   get analysisReady(): boolean { return this.owner.cache.hasAnalysis(this.analysisKey) }
   releaseRemote(): Promise<void> {
-    return this.remoteRelease ??= this.remote
-      ? this.client.closeAfter(this.remote, [...this.requests]) : Promise.resolve()
+    if (this.remoteRelease) return this.remoteRelease
+    if (!this.remote) {
+      this.remoteRelease = Promise.resolve()
+      return this.remoteRelease
+    }
+    // After a skip, a shared cache producer may still be serving another
+    // playback. Stop preparation as soon as the last such request goes away.
+    const readers = [...this.requests.values()]
+    const cancelIfUnused = () => {
+      if (readers.every(reader => reader.aborted)) this.preparation.abort()
+    }
+    for (const reader of readers) reader.addEventListener('abort', cancelIfUnused, { once: true })
+    cancelIfUnused()
+    this.remoteRelease = this.client.closeAfter(this.remote, [...this.requests.keys()]).finally(() => {
+      for (const reader of readers) reader.removeEventListener('abort', cancelIfUnused)
+    })
+    return this.remoteRelease
   }
 
   dispose(): void {

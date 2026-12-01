@@ -504,6 +504,118 @@ function fastLink(key: string) {
   return estimates
 }
 
+test('a partially cached song keeps streaming after a temporary failure to reopen it on Sidecar', async t => {
+  const f = await fixture(t)
+  const config = { ...options, profile: 'automatic' as const }
+  const first = await f.owner.open(f.connection, config, signal())
+  await first.segment(0, 'lossless', signal())
+  first.dispose(); await first.releaseRemote()
+
+  let attempts = 0
+  const request = f.connection.request!
+  const connection: StratumProofAuthentication = { ...f.connection, request: async (path, ...args) => {
+    if (path.includes('/playbacks/') && ++attempts === 1) throw new StratumProofError(503)
+    return request(path, ...args)
+  } }
+  const replay = await f.owner.open(connection, config, signal())
+  const automatic = new StratumQualityController({ source, initial: 'lossless', mode: 'automatic', key: 'partial',
+    estimates: fastLink('partial'), buffer: () => ({ position: 3, ahead: 1 }) })
+  const stop = new AbortController()
+  const diagnostics = new StratumSegmentDiagnostics()
+  const fetcher = new StratumFetchAhead(replay, 0, stop.signal, 'lossless', diagnostics, () => {}, automatic)
+  try {
+    assert.equal((await fetcher.take(0)).segment.localCacheHit, true)
+    for (const start of [192000, 384000]) {
+      assert.equal((await fetcher.take(start)).segment.metadata.presentation.start, start)
+    }
+    assert.equal(attempts, 2)
+    assert.deepEqual(f.state.starts, [0, 192000, 384000])
+    const failed = diagnostics.snapshot().segments.find(segment => segment.state === 'failed')
+    assert.equal(failed?.httpStatus, 503)
+    assert.equal(failed?.failureStage, 'acquire')
+  } finally { stop.abort(); await fetcher.finished; replay.dispose() }
+})
+
+test('replay can use a cached interval during a slow Sidecar open and still fetch the missing tail', { timeout: 10000 }, async t => {
+  const f = await fixture(t)
+  const config = { ...options, profile: 'automatic' as const }
+  const first = await f.owner.open(f.connection, config, signal())
+  await first.segment(0, 'opus-128', signal())
+  first.dispose(); await first.releaseRemote()
+  const other = await f.owner.open(f.connection, { ...config, track: 'another-song' }, signal())
+  await other.segment(0, 'lossless', signal())
+  other.dispose(); await other.releaseRemote()
+
+  const acquire = f.cache.acquire.bind(f.cache)
+  let upgradeCancelled: () => void
+  f.cache.acquire = (source, reader) => {
+    if (source.representation !== 'segment:v1:lossless:0:192000') return acquire(source, reader)
+    return acquire({ ...source, open: requestSignal => {
+      requestSignal.addEventListener('abort', upgradeCancelled, { once: true })
+      return source.open(requestSignal)
+    } }, reader)
+  }
+  for (let visit = 0; visit < 2; visit++) {
+    // The first visit is interrupted after the cache wins; on Retry the same
+    // prefix is still there and the source still takes time to prepare.
+    const replay = await f.owner.open(f.connection, config, signal())
+    const automatic = new StratumQualityController({ source, initial: 'lossless', mode: 'automatic', key: 'slow-open',
+      estimates: fastLink('slow-open'), buffer: () => ({ position: 0, ahead: replay.playableAhead(0) }) })
+    let ready!: () => void
+    f.state.hold = new Promise<void>(resolve => { ready = resolve })
+    const abandoned = new Promise<void>(resolve => { upgradeCancelled = resolve })
+    const opens = f.state.opens
+    const stop = new AbortController()
+    const fetcher = new StratumFetchAhead(replay, 0, stop.signal, 'lossless', new StratumSegmentDiagnostics(), () => {}, automatic)
+    try {
+      await until(() => f.state.opens === opens + 1)
+      assert.equal((await fetcher.take(0)).segment.metadata.quality, 'opus-128')
+      await abandoned
+      if (visit === 1) {
+        ready()
+        assert.equal((await fetcher.take(192000)).segment.metadata.presentation.start, 192000)
+        assert.equal((await fetcher.take(384000)).segment.metadata.presentation.start, 384000)
+        assert.equal(f.state.opens, opens + 1, 'all segment attempts share the prepared playback')
+      }
+    } finally { stop.abort(); ready(); await fetcher.finished; replay.dispose(); await replay.releaseRemote() }
+  }
+  assert.equal(f.state.closes, f.state.opens, 'interrupted opens leave no Sidecar slots behind')
+})
+
+test('skipping during a lazy Sidecar open preserves a missing interval shared with a second playback', async t => {
+  const f = await fixture(t)
+  const first = await f.owner.open(f.connection, options, signal())
+  await first.segment(0, 'lossless', signal())
+  first.dispose()
+  await first.releaseRemote()
+
+  const a = await f.owner.open(f.connection, options, signal())
+  const b = await f.owner.open(f.connection, options, signal())
+  let finishOpen!: () => void
+  f.state.hold = new Promise<void>(resolve => { finishOpen = resolve })
+  const stop = new AbortController()
+  const pendingA = a.segment(192000, 'lossless', stop.signal)
+  const cancelled = assert.rejects(pendingA, { name: 'AbortError' })
+  try {
+    await until(() => f.state.opens === 2)
+    const pendingB = b.segment(192000, 'lossless', signal())
+    await until(() => (b as unknown as { leases: Map<string, unknown> }).leases.size === 1)
+    stop.abort()
+    a.dispose()
+    await cancelled
+    finishOpen()
+    assert.equal((await pendingB).metadata.presentation.start, 192000)
+    assert.deepEqual(f.state.starts, [0, 192000])
+  } finally {
+    finishOpen()
+    stop.abort()
+    a.dispose()
+    b.dispose()
+    await Promise.all([a.releaseRemote(), b.releaseRemote()])
+  }
+  assert.equal(f.state.closes, 2)
+})
+
 test('a cached successor plays at once while its optional upgrade waits for the next-track gate', async t => {
   const f = await fixture(t)
   await retainAt128(f)

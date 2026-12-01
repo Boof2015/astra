@@ -19,6 +19,10 @@ export interface StreamingDiagnosticSegment {
   serverCacheHit: boolean | null
   /** Retained by Astra; distinct from Sidecar’s conversion cache. */
   localCacheHit?: boolean
+  /** Only known stages, transport categories and HTTP status codes leave main. */
+  failureStage?: 'acquire' | 'cache-read' | 'decode'
+  httpStatus?: number
+  networkFailure?: 'timeout' | 'connection' | 'interrupted'
 }
 
 export interface StreamingDiagnosticCacheRange {

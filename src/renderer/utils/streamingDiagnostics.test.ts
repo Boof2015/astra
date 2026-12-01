@@ -9,6 +9,7 @@ const reading: StreamingDiagnosticsReading = { title: 'Track', artist: 'Artist',
 
 test('copied timing reports retain failed/pending attempts but omit identifying fields and bound their size', () => {
   const segments = Array.from({ length: 300 }, (_, i) => ({ ...segment(i * 4, i === 299 ? 'requesting' : 'decoded'),
+    ...(i === 298 ? { state: 'failed' as const, failureStage: 'acquire' as const, httpStatus: 503 } : {}),
     elapsedMs: 8000, connectionMs: 6000, responseWaitMs: 1200, transferMs: 700, decodeMs: 100,
     privateDetail: 'PRIVATE-SEGMENT-DATA' }))
   const session: StreamingDiagnosticsSession = { sessionId: 9876, transport: 'stratum', start: 0, duration: 1200,
@@ -21,6 +22,8 @@ test('copied timing reports retain failed/pending attempts but omit identifying 
   assert.equal(report.current.segments.length, 256)
   assert.equal(report.current.omittedSegments, 48)
   assert.equal(report.current.segments.at(-1).state, 'requesting')
+  assert.equal(report.current.segments.at(-2).httpStatus, 503)
+  assert.equal(report.current.segments.at(-2).failureStage, 'acquire')
   assert.equal(report.current.segments.at(-1).elapsedMs, 8000)
   assert.equal(report.current.segments.at(-1).connectionMs, 6000)
   assert.equal(report.current.segments.at(-1).responseWaitMs, 1200)

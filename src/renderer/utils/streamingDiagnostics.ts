@@ -29,6 +29,7 @@ export function streamingTimingReport(reading: StreamingDiagnosticsReading): str
     omittedSegments: value.omittedSegments + Math.max(0, value.segments.length - 256),
     segments: value.segments.slice(-256).map(segment => ({
       start: segment.start, end: segment.end, quality: segment.quality, state: segment.state,
+      failureStage: segment.failureStage, httpStatus: segment.httpStatus, networkFailure: segment.networkFailure,
       elapsedMs: segment.elapsedMs, connectionMs: segment.connectionMs ?? null,
       responseWaitMs: segment.responseWaitMs ?? null, transferMs: segment.transferMs,
       decodeMs: segment.decodeMs, receivedBytes: segment.receivedBytes, payloadBytes: segment.payloadBytes,

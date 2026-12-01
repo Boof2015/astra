@@ -70,7 +70,7 @@ export class StratumFetchAhead {
             // Never return/retain the packet in the receipt. The decoder reads it
             // from disk when needed, with at most one interval of PCM pending.
             return { quality: actual, diagnostic }
-          } catch (error) { diagnostic.failed(attemptSignal.aborted); throw error }
+          } catch (error) { diagnostic.failed(attemptSignal.aborted, error); throw error }
         }
         if (retained && automatic?.prefers(retained)) {
           const optional = new AbortController()
@@ -134,7 +134,7 @@ export class StratumFetchAhead {
     try {
       const segment = await this.cached.segment(start, prepared.quality, this.signal)
       return { segment, diagnostic: prepared.diagnostic }
-    } catch (error) { prepared.diagnostic.failed(this.signal.aborted); throw error }
+    } catch (error) { prepared.diagnostic.failed(this.signal.aborted, error); throw error }
   }
 
   private async retainedNow(start: number, quality: StratumProofQuality) {
@@ -144,6 +144,6 @@ export class StratumFetchAhead {
       const segment = await this.cached.segment(start, quality, this.signal)
       diagnostic.received(segment.payload.length, null, true, quality)
       return { segment, diagnostic }
-    } catch (error) { diagnostic.failed(this.signal.aborted); throw error }
+    } catch (error) { diagnostic.failed(this.signal.aborted, error); throw error }
   }
 }

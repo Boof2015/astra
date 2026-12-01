@@ -30,6 +30,8 @@ export interface RemoteAudioSource {
   /** A safe, final error for a producer failure (such as refused access): it is
    * not retried and is surfaced instead of the generic message. */
   refusal?: (error: unknown) => Error | null
+  /** Optional app-owned error to surface after the normal retry budget is exhausted. */
+  finalNetworkError?: (cause: unknown) => Error | null
 }
 
 interface CacheRecord {
@@ -421,8 +423,9 @@ export class RemoteAudioCache {
     if (entry.complete || entry.error || this.producers.has(entry)) return
     this.producers.add(entry)
     source.observeTransfer?.({ phase: 'start' })
-    entry.task = this.download(entry, source).catch(async () => {
+    entry.task = this.download(entry, source).catch(async (error: unknown) => {
       // Never expose authenticated request URLs through fetch error messages.
+      if (error instanceof RetryableDownloadError) entry.error ??= source.finalNetworkError?.(error.cause) ?? null
       entry.error ??= new Error('Remote audio download failed. Retry this track.')
       this.notify(entry)
       try {

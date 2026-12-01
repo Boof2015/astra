@@ -1162,6 +1162,13 @@ test('Stratum restartable PCM keeps Standard seek, failure and next-track behavi
     message: 'Stratum test sign-in expired', decodedFrames: 1000, decodedSeconds: 1 })
   assert.equal(ended, false)
   assert.ok(!h.workletMessages.slice(before).some(message => message.type === 'set-source-ended'))
+  const stalledAt = h.engine.currentTime
+  const retry = h.engine.seek(stalledAt) // The transport's Retry action for an existing session.
+  await flush()
+  assert.equal(h.requests[3].path, h.track.path)
+  assert.equal(h.requests[3].target, stalledAt)
+  h.complete(3); await retry
+  assert.equal(h.engine.getRemoteStreamSessionId(), 4)
 })
 
 test('Stratum quality follows rendered frames, survives pauses, and drops obsolete markers on seek', async t => {

@@ -193,7 +193,7 @@ export class StratumProofPcm {
                 current.received(result.payload.length, result.metadata.retained_cache_hit ?? null, false, result.metadata.quality)
                 timing?.ready(result.metadata.quality, frames, result.payload.length)
                 return result
-              } catch (error) { current.failed(attemptSignal.aborted); throw error }
+              } catch (error) { current.failed(attemptSignal.aborted, error); throw error }
             }
             segment = automatic ? await automatic.fetch(frames, selected, signal, read) : await read(selected, signal)
           }
@@ -205,7 +205,7 @@ export class StratumProofPcm {
           signal.throwIfAborted()
           diagnostic!.decoded()
         } catch (error) {
-          diagnostic?.failed(signal.aborted)
+          diagnostic?.failed(signal.aborted, error)
           throw error
         }
         if (this.previousQuality !== selected) {
