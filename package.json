@@ -46,6 +46,7 @@
     "test:native-playback": "node ./scripts/node/run-native-playback-state-tests.cjs",
     "test:native-progressive-input": "node ./scripts/node/run-native-progressive-input-prototype.cjs",
     "test:adaptive-upmixer": "c++ -std=c++17 -O3 -fno-fast-math native/src/dsp_utils.cpp native/src/adaptive_upmixer.cpp native/test/adaptive_upmixer_test.cpp -I native/src -o /tmp/astra-adaptive-upmixer-tests && /tmp/astra-adaptive-upmixer-tests",
+    "benchmark:local-scanner": "ELECTRON_RUN_AS_NODE=1 electron --experimental-strip-types --loader ./scripts/node/electron-test-loader.mjs scripts/research/local-scanner-benchmark.ts",
     "benchmark:adaptive-upmixer": "c++ -std=c++17 -O3 -fno-fast-math native/src/dsp_utils.cpp native/src/adaptive_upmixer.cpp native/test/adaptive_upmixer_benchmark.cpp -I native/src -o /tmp/astra-adaptive-upmixer-benchmark && /tmp/astra-adaptive-upmixer-benchmark",
     "research:upmix": "node ./scripts/research/upmix.cjs",
     "test:research-upmix": "node --test scripts/research/upmix.test.cjs",

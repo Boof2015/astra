@@ -9,7 +9,7 @@ import { readdir, stat, mkdir, writeFile, readFile, access, rm, mkdtemp, copyFil
 import type { Dirent, Stats } from 'fs'
 import { createHash, randomUUID } from 'crypto'
 import { execFile, type ExecFileOptions } from 'child_process'
-import { tmpdir, cpus } from 'os'
+import { tmpdir, cpus, availableParallelism } from 'os'
 import { createRequire } from 'module'
 import { parsePlaylistDocument, type ParsedPlaylistEntry, type PlaylistImportDetectedFormat } from './playlistImport'
 import {
@@ -798,6 +798,7 @@ type LibraryFolderScanMode = 'incremental' | 'force'
 interface ScanWriteOptions extends ScanControlOptions {
   persist?: boolean
   syncSessionKey?: string | null
+  session?: LocalScanSession
   onCleanupDiagnostics?: (diagnostics: LibraryCleanupDiagnostics) => void
 }
 
@@ -838,6 +839,16 @@ export interface LibraryFolderScanDiagnostics {
   existingFolderRowsIndexed: number
   workerCount: number
   processingWallMs: number
+  folderFinalizeMs: number
+  probeWorkerLimit: number
+  fileStatCount: number
+  tagReadCount: number
+  cumulativeTagReadMs: number
+  probeCount: number
+  cumulativeProbeMs: number
+  artworkOperationCount: number
+  trackWriteCount: number
+  cumulativeTrackWriteMs: number
   cumulativeFileStatMs: number
   cumulativeArtworkLookupMs: number
   cumulativeMetadataParseMs: number
@@ -860,6 +871,7 @@ export interface LibraryCleanupDiagnostics {
   totalMs: number
   queryMs: number
   localTrackCount: number
+  filesystemStatCount: number
   filesystemValidationMs: number
   filesystemMissingCount: number
   filesystemErrorCount: number
@@ -1020,9 +1032,6 @@ let artistImageDir: string = ''
 let replayGainScanEnabled: boolean = true
 let ratingPreferences: RatingPreferences = { enabled: false, writeToFiles: false }
 const RATING_PREFERENCES_KEY = 'rating-preferences-v1'
-const SCAN_PARALLEL_MIN_FILES = 250
-const SCAN_PARALLEL_MIN_WORKERS = 2
-const SCAN_PARALLEL_MAX_WORKERS = 4
 const BACKFILL_PARALLEL_MIN_FILES = 80
 const BACKFILL_PARALLEL_MIN_WORKERS = 2
 const BACKFILL_PARALLEL_MAX_WORKERS = 3
@@ -1178,22 +1187,55 @@ function isRunningOnBatteryPower(): boolean {
   }
 }
 
-function resolveScanWorkerCount(fileCount: number): number {
-  if (fileCount <= 0) return 1
-  if (fileCount < SCAN_PARALLEL_MIN_FILES) return 1
-  if (isRunningOnBatteryPower()) return 1
-
-  const cpuCount = cpus().length
-  if (!Number.isFinite(cpuCount) || cpuCount <= 1) {
-    return 1
-  }
-
-  const adaptiveConcurrency = Math.floor(cpuCount / 2)
-  return Math.max(
-    SCAN_PARALLEL_MIN_WORKERS,
-    Math.min(SCAN_PARALLEL_MAX_WORKERS, adaptiveConcurrency)
-  )
+interface ScanWorkerLimits {
+  fileWorkers?: number
+  probeWorkers?: number
 }
+
+// One operation owns its file and subprocess budgets across all mapped roots.
+export function createLocalScanSession(roots: readonly string[], limits: ScanWorkerLimits = {}) {
+  const fileWorkers = limits.fileWorkers ?? Math.min(8, Math.ceil(availableParallelism() / 2))
+  const probeWorkers = Math.min(fileWorkers, limits.probeWorkers ?? 6)
+  if (![fileWorkers, probeWorkers].every(limit => Number.isInteger(limit) && limit >= 1 && limit <= 8)) {
+    throw new RangeError('Local scan worker limits must be integers between 1 and 8')
+  }
+  const rootKeys = new Set(roots.map(normalizeComparableFsPath))
+  const checkAliases = comparableFsPathFoldsCase() && [...rootKeys].some(root => {
+    for (let parent = dirname(root); parent !== root; parent = dirname(parent)) {
+      if (rootKeys.has(parent)) return true
+      if (parent === dirname(parent)) break
+    }
+    return false
+  })
+  let available = probeWorkers
+  const waiting: Array<() => void> = []
+  async function runSubprocess<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    throwIfScanCancelled(signal)
+    if (available > 0) available--
+    else await new Promise<void>(resolve => waiting.push(resolve))
+    try {
+      throwIfScanCancelled(signal)
+      return await task()
+    } finally {
+      const next = waiting.shift()
+      if (next) next()
+      else available++
+    }
+  }
+  return {
+    roots, fileWorkers, probeWorkers, runSubprocess, checkAliases,
+    indexed: false,
+    existing: new Map<string, ExistingTrackScanRow[]>(),
+    verified: new Map<string, Pick<Stats, 'dev' | 'ino'>>(),
+    // Two overlapping roots can spell the same physical path differently.
+    aliases: new Map<string, string[]>(),
+    failedStats: new Set<string>(),
+    completedRoots: new Set<string>(),
+    unreadable: new Set<string>()
+  }
+}
+
+type LocalScanSession = ReturnType<typeof createLocalScanSession>
 
 function resolveBackfillWorkerCount(fileCount: number): number {
   if (fileCount <= 0) return 1
@@ -1233,7 +1275,9 @@ async function runWithConcurrency<T>(
     }
   }
 
-  await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+  const results = await Promise.allSettled(Array.from({ length: workerCount }, () => runWorker()))
+  const failure = results.find(result => result.status === 'rejected')
+  if (failure) throw failure.reason
 }
 
 async function pathExists(path: string): Promise<boolean> {
@@ -2754,6 +2798,8 @@ export async function initDatabase(): Promise<void> {
       availability_reason TEXT,
       file_created_at INTEGER,
       file_created_at_scanned INTEGER NOT NULL DEFAULT 0,
+      scanned_mtime_ms REAL,
+      scanned_size INTEGER,
       play_count INTEGER NOT NULL DEFAULT 0,
       last_played_at INTEGER,
       sync_session_key TEXT,
@@ -3030,6 +3076,9 @@ export async function initDatabase(): Promise<void> {
   } catch {
     // Column already exists.
   }
+  const trackColumns = new Set(db.all<{ name: string }>('PRAGMA table_info(tracks)').map(row => row.name))
+  if (!trackColumns.has('scanned_mtime_ms')) db.run('ALTER TABLE tracks ADD COLUMN scanned_mtime_ms REAL')
+  if (!trackColumns.has('scanned_size')) db.run('ALTER TABLE tracks ADD COLUMN scanned_size INTEGER')
   // Existing non-null values were necessarily obtained by an earlier scan or
   // backfill. Null remains unchecked once after migration, then the explicit
   // flags distinguish a legitimate absent tag/timestamp from unfinished work.
@@ -3097,13 +3146,18 @@ export async function initDatabase(): Promise<void> {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       path TEXT UNIQUE NOT NULL,
       added_at INTEGER NOT NULL,
-      hidden INTEGER NOT NULL DEFAULT 0
+      hidden INTEGER NOT NULL DEFAULT 0,
+      scan_mount_path TEXT
     )
   `)
   try {
     db.run('ALTER TABLE folders ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0')
   } catch {
     // Column already exists.
+  }
+
+  if (!db.all<{ name: string }>('PRAGMA table_info(folders)').some(row => row.name === 'scan_mount_path')) {
+    db.run('ALTER TABLE folders ADD COLUMN scan_mount_path TEXT')
   }
 
   db.run(`
@@ -7074,7 +7128,7 @@ function getRelativeParentPath(relativeSubfolderPath: string): string {
 // Get library folders
 export function getLibraryFolders(): LibraryFolder[] {
   if (!db) return []
-  return db.all<LibraryFolder>('SELECT * FROM folders ORDER BY path')
+  return db.all<LibraryFolder>('SELECT id, path, added_at, hidden FROM folders ORDER BY path')
 }
 
 function getLibraryFolderByPath(folderPath: string): LibraryFolder | null {
@@ -7628,6 +7682,8 @@ export async function factoryResetLibraryData(): Promise<void> {
 
 // Scan a folder for audio files
 interface ExistingTrackScanState {
+  scanned_mtime_ms: number | null
+  scanned_size: number | null
   id: number
   modified_at: number
   file_created_at: number | null
@@ -7652,7 +7708,7 @@ interface FolderArtworkScanCache {
 
 function classifyIncrementalTrackScan(
   existing: ExistingTrackScanState | undefined,
-  fileModifiedAtMs: number,
+  file: Pick<Stats, 'mtimeMs' | 'size'>,
   folderArtworkCandidate: FolderArtworkCandidate | null
 ): { skip: boolean; reasons: LibraryIncrementalReparseReason[] } {
   if (!existing) {
@@ -7660,7 +7716,11 @@ function classifyIncrementalTrackScan(
   }
 
   const reasons: LibraryIncrementalReparseReason[] = []
-  if (existing.modified_at < fileModifiedAtMs) reasons.push('file_modified')
+  // A failed metadata read invalidates the observation; NULL is reserved for a legacy row.
+  const fileChanged = existing.scanned_size === -1 || (existing.scanned_mtime_ms === null || existing.scanned_size === null
+    ? existing.modified_at < file.mtimeMs
+    : existing.scanned_mtime_ms !== file.mtimeMs || existing.scanned_size !== file.size)
+  if (fileChanged) reasons.push('file_modified')
   if (replayGainScanEnabled && existing.replaygain_track_gain_scanned !== 1) {
     reasons.push('replaygain_track_missing')
   }
@@ -7694,7 +7754,8 @@ interface ExistingTrackScanRow extends ExistingTrackScanState {
 async function resolveExistingTrackForScannedFile(
   filePath: string,
   fileStat: Stats,
-  candidates: ExistingTrackScanRow[] | undefined
+  candidates: ExistingTrackScanRow[] | undefined,
+  uniqueSpelling: () => boolean
 ): Promise<ExistingTrackScanState | undefined> {
   if (!candidates || candidates.length === 0) return undefined
   if (candidates.length === 1 && candidates[0].path === filePath) return candidates[0]
@@ -7712,7 +7773,7 @@ async function resolveExistingTrackForScannedFile(
       }
     } catch (err: unknown) {
       const code = getErrorCode(err)
-      if (code === 'ENOENT' || code === 'ENOTDIR') {
+      if ((code === 'ENOENT' || code === 'ENOTDIR') && uniqueSpelling()) {
         verified.push(candidate)
       }
       // Other errors (EACCES…): leave the row alone.
@@ -7897,6 +7958,16 @@ function createEmptyFolderScanDiagnostics(mode: LibraryFolderScanMode): LibraryF
     existingFolderRowsIndexed: 0,
     workerCount: 1,
     processingWallMs: 0,
+    folderFinalizeMs: 0,
+    probeWorkerLimit: 0,
+    fileStatCount: 0,
+    tagReadCount: 0,
+    cumulativeTagReadMs: 0,
+    probeCount: 0,
+    cumulativeProbeMs: 0,
+    artworkOperationCount: 0,
+    trackWriteCount: 0,
+    cumulativeTrackWriteMs: 0,
     cumulativeFileStatMs: 0,
     cumulativeArtworkLookupMs: 0,
     cumulativeMetadataParseMs: 0,
@@ -7906,6 +7977,33 @@ function createEmptyFolderScanDiagnostics(mode: LibraryFolderScanMode): LibraryF
     reparseReasonCounts: {},
     metadataTimingByExtension: {}
   }
+}
+
+// A removable filesystem can leave an ordinary empty mount directory behind.
+// Remember the mount *path* so a remount with a new device number still works.
+async function rememberScanMount(root: string): Promise<void> {
+  let directory = resolvePath(root)
+  try {
+    let device = (await stat(directory)).dev
+    let parent = dirname(directory)
+    while (parent !== directory) {
+      const parentDevice = (await stat(parent)).dev
+      if (parentDevice !== device) break
+      device = parentDevice
+      directory = parent
+      parent = dirname(directory)
+    }
+  } catch (error) {
+    if (!getErrorCode(error)) throw error
+    // A directory can disappear while a scan is finishing. Try again next time.
+    return
+  }
+  db?.run('UPDATE folders SET scan_mount_path=? WHERE path=?', [directory, root], { affectsLibrary: false })
+}
+
+async function scanMountIsPresent(mount: string): Promise<boolean> {
+  const parent = dirname(mount)
+  return parent === mount || (await stat(mount)).dev !== (await stat(parent)).dev
 }
 
 export async function scanFolder(
@@ -7927,11 +8025,36 @@ export async function scanFolder(
   const totalStartedAt = diagnosticsEnabled ? libraryDiagnosticNow() : 0
   throwIfScanCancelled(signal)
 
+  const session = options.session ?? createLocalScanSession([folderPath])
+  const mappedRoot = db.get<{ scan_mount_path: string | null }>('SELECT scan_mount_path FROM folders WHERE path=?', [folderPath])
+  if (mappedRoot?.scan_mount_path) {
+    try {
+      if (!await scanMountIsPresent(mappedRoot.scan_mount_path)) {
+        throw Object.assign(new Error('The filesystem containing this music folder is unmounted.'), { code: 'ENODEV' })
+      }
+    } catch (error) {
+      session.unreadable.add(normalizeComparableFsPath(folderPath))
+      onIssue?.(createLibraryScanIssue('discovery', folderPath, error))
+      return { added: 0, updated: 0, errors: 0, skippedDirs: [folderPath], diagnostics: createEmptyFolderScanDiagnostics(mode) }
+    }
+  }
   const excludedAbsolutePaths = getExcludedAbsolutePathsForFolder(folderPath)
   const excludedCleanupStartedAt = diagnosticsEnabled ? libraryDiagnosticNow() : 0
   let excludedTrackCount = 0
   if (excludedAbsolutePaths.length > 0) {
     excludedTrackCount = deleteTracksByAbsolutePrefixes(excludedAbsolutePaths)
+    if (excludedTrackCount && session.indexed) {
+      const prefixes = excludedAbsolutePaths.map(normalizeComparableFsPath)
+      for (const key of session.existing.keys()) {
+        if (isDirectoryExcludedPath(key, prefixes)) session.existing.delete(key)
+      }
+      for (const key of session.aliases.keys()) {
+        if (isDirectoryExcludedPath(key, prefixes)) session.aliases.delete(key)
+      }
+      for (const path of session.verified.keys()) {
+        if (isDirectoryExcludedPath(path, prefixes)) session.verified.delete(path)
+      }
+    }
   }
   const excludedTrackCleanupMs = diagnosticsEnabled ? libraryDiagnosticNow() - excludedCleanupStartedAt : 0
 
@@ -7947,6 +8070,7 @@ export async function scanFolder(
     onIssue,
     folderArtworkCache
   })
+  for (const dir of skippedDirs) session.unreadable.add(normalizeComparableFsPath(dir))
   const discoveryMs = diagnosticsEnabled ? libraryDiagnosticNow() - discoveryStartedAt : 0
   let added = 0
   let updated = 0
@@ -7956,6 +8080,13 @@ export async function scanFolder(
   let existingFolderRowsIndexed = 0
   let cumulativeFileStatMs = 0
   let cumulativeArtworkLookupMs = 0
+  let tagReadCount = 0
+  let cumulativeTagReadMs = 0
+  let probeCount = 0
+  let cumulativeProbeMs = 0
+  let artworkOperationCount = 0
+  let trackWriteCount = 0
+  let cumulativeTrackWriteMs = 0
   let cumulativeMetadataParseMs = 0
   let skippedKnownFileCount = 0
   let metadataParsedFileCount = 0
@@ -7969,23 +8100,23 @@ export async function scanFolder(
   // Existing rows keyed by case-folded path so a casing-only folder rename
   // still matches the stored row instead of inserting a duplicate (#180).
   const existingIndexStartedAt = diagnosticsEnabled ? libraryDiagnosticNow() : 0
-  const existingByComparablePath = new Map<string, ExistingTrackScanRow[]>()
-  if (files.length > 0) {
+  if (!session.indexed && files.length > 0) {
     for (const row of db.iterate<ExistingTrackScanRow>(
-      "SELECT id, path, modified_at, file_created_at, file_created_at_scanned, artwork_hash, replaygain_track_gain_db, replaygain_album_gain_db, replaygain_track_gain_scanned, replaygain_album_gain_scanned FROM tracks WHERE source_type = 'local'"
+      "SELECT id, path, modified_at, scanned_mtime_ms, scanned_size, file_created_at, file_created_at_scanned, artwork_hash, replaygain_track_gain_db, replaygain_album_gain_db, replaygain_track_gain_scanned, replaygain_album_gain_scanned FROM tracks WHERE source_type = 'local'"
     )) {
-      if (diagnosticsEnabled) existingRowsVisited += 1
-      if (!isSameOrDescendantPath(row.path, folderPath)) continue
-      if (diagnosticsEnabled) existingFolderRowsIndexed += 1
+      if (diagnosticsEnabled) existingRowsVisited++
+      if (session.roots.length === 1 && !isSameOrDescendantPath(row.path, folderPath)) continue
+      if (diagnosticsEnabled) existingFolderRowsIndexed++
       const key = normalizeComparableFsPath(row.path)
-      const rows = existingByComparablePath.get(key)
+      const rows = session.existing.get(key)
       if (rows) rows.push(row)
-      else existingByComparablePath.set(key, [row])
+      else session.existing.set(key, [row])
     }
+    session.indexed = true
   }
   const existingIndexMs = diagnosticsEnabled ? libraryDiagnosticNow() - existingIndexStartedAt : 0
 
-  const scanWorkerCount = resolveScanWorkerCount(files.length)
+  const scanWorkerCount = Math.min(session.fileWorkers, files.length)
 
   // Lazily prepare only after the normal scan decision selected a file. Rating
   // support must never add I/O or change classifyIncrementalTrackScan's fast path.
@@ -8007,26 +8138,63 @@ export async function scanFolder(
     }
   }
 
+  let invalidateObservation: ReturnType<LibrarySqliteDatabase['prepareRun']> | undefined
+  let seedObservation: ReturnType<LibrarySqliteDatabase['prepareRun']> | undefined
+  let updateTrack: ReturnType<LibrarySqliteDatabase['prepareRun']> | undefined
+  let insertTrack: ReturnType<LibrarySqliteDatabase['prepareRun']> | undefined
+  let fileStatCount = 0
+  // Only a stale case-variant candidate needs this check. On a case-sensitive
+  // volume two distinct new spellings must never both claim the same missing row.
+  let ambiguousSpellings: Set<string> | undefined
+  function uniqueSpelling(key: string): boolean {
+    if (!ambiguousSpellings) {
+      const seen = new Set<string>()
+      ambiguousSpellings = new Set()
+      for (const path of files) {
+        const folded = normalizeComparableFsPath(path)
+        if (seen.has(folded)) ambiguousSpellings.add(folded)
+        seen.add(folded)
+      }
+    }
+    return !ambiguousSpellings.has(key)
+  }
+
   const processingStartedAt = diagnosticsEnabled ? libraryDiagnosticNow() : 0
   await runWithConcurrency(files, scanWorkerCount, async (filePath) => {
+    let readingExisting = false
     try {
       throwIfScanCancelled(signal)
       if (!db) return
 
+      // Nested mapped roots can discover the same exact path more than once.
+      if (session.verified.has(filePath)) return
+      if (diagnosticsEnabled) fileStatCount++
       const fileStatStartedAt = diagnosticsEnabled ? libraryDiagnosticNow() : 0
       const fileStat = diagnosticsEnabled
         ? await stat(filePath).finally(() => {
             cumulativeFileStatMs += libraryDiagnosticNow() - fileStatStartedAt
           })
         : await stat(filePath)
+      const key = normalizeComparableFsPath(filePath)
+      if (session.checkAliases) {
+        const spellings = session.aliases.get(key)
+        if (spellings?.some(path => {
+          const previous = session.verified.get(path)
+          return previous?.dev === fileStat.dev && previous.ino === fileStat.ino
+        })) return
+        if (spellings) spellings.push(filePath)
+        else session.aliases.set(key, [filePath])
+      }
+      session.verified.set(filePath, { dev: fileStat.dev, ino: fileStat.ino })
       const fileCreatedAt = normalizeFileCreatedAtMs(fileStat.birthtimeMs)
 
       const existing = await resolveExistingTrackForScannedFile(
         filePath,
         fileStat,
-        existingByComparablePath.get(normalizeComparableFsPath(filePath))
+        session.existing.get(key),
+        () => uniqueSpelling(key)
       )
-      if (diagnosticsEnabled && !existing) newFileCount += 1
+      if (diagnosticsEnabled && !existing) newFileCount++
 
       let folderArtworkCandidate: FolderArtworkCandidate | null = null
       // Scan for Changes only needs to look up sidecar artwork when a known
@@ -8035,17 +8203,27 @@ export async function scanFolder(
       // directory and dominated scans on large HDD/network libraries. A force
       // scan still re-reads metadata and detects replacements of existing
       // sidecar artwork.
-      if (mode === 'incremental' && existing?.artwork_hash == null) {
+      if (mode === 'incremental' && existing && existing.artwork_hash == null) {
         const artworkLookupStartedAt = diagnosticsEnabled ? libraryDiagnosticNow() : 0
         folderArtworkCandidate = await getFolderArtworkCandidate(dirname(filePath), folderArtworkCache)
         if (diagnosticsEnabled) {
+          artworkOperationCount++
           cumulativeArtworkLookupMs += libraryDiagnosticNow() - artworkLookupStartedAt
         }
       }
       const decision = mode === 'incremental'
-        ? classifyIncrementalTrackScan(existing, fileStat.mtimeMs, folderArtworkCandidate)
+        ? classifyIncrementalTrackScan(existing, fileStat, folderArtworkCandidate)
         : { skip: false, reasons: ['force_mode'] as LibraryIncrementalReparseReason[] }
       if (decision.skip) {
+        if (existing && (existing.scanned_mtime_ms === null || existing.scanned_size === null)) {
+          const started = diagnosticsEnabled ? libraryDiagnosticNow() : 0
+          seedObservation ??= db.prepareRun('UPDATE tracks SET scanned_mtime_ms=?, scanned_size=? WHERE id=?', { affectsLibrary: false })
+          seedObservation([fileStat.mtimeMs, fileStat.size, existing.id])
+          if (diagnosticsEnabled) {
+            trackWriteCount++
+            cumulativeTrackWriteMs += libraryDiagnosticNow() - started
+          }
+        }
         if (diagnosticsEnabled) skippedKnownFileCount += 1
         return
       }
@@ -8053,16 +8231,15 @@ export async function scanFolder(
         for (const reason of decision.reasons) recordReason(reason)
       }
 
+      readingExisting = Boolean(existing)
       if (diagnosticsEnabled) metadataParsedFileCount += 1
       const metadataStartedAt = diagnosticsEnabled ? libraryDiagnosticNow() : 0
-      const metadataOptions: ExtractMetadataOptions = diagnosticsEnabled
-        ? {
-            folderArtworkCache,
-            onFolderArtworkTiming: (durationMs) => {
-              cumulativeArtworkLookupMs += durationMs
-            }
-          }
-        : { folderArtworkCache }
+      const metadataOptions: ExtractMetadataOptions = {
+        folderArtworkCache, session, signal,
+        onTagReadTiming: diagnosticsEnabled ? ms => { tagReadCount++; cumulativeTagReadMs += ms } : undefined,
+        onProbeTiming: diagnosticsEnabled ? ms => { probeCount++; cumulativeProbeMs += ms } : undefined,
+        onFolderArtworkTiming: diagnosticsEnabled ? ms => { artworkOperationCount++; cumulativeArtworkLookupMs += ms } : undefined
+      }
       const metadata = diagnosticsEnabled
         ? await extractMetadata(filePath, metadataOptions).finally(() => {
             const durationMs = libraryDiagnosticNow() - metadataStartedAt
@@ -8073,40 +8250,54 @@ export async function scanFolder(
             else metadataTimingsByExtension.set(extension, [durationMs])
           })
         : await extractMetadata(filePath, metadataOptions)
+      throwIfScanCancelled(signal)
+      const writeStartedAt = diagnosticsEnabled ? libraryDiagnosticNow() : 0
       const now = Date.now()
       const replayGainScanned = replayGainScanEnabled ? 1 : 0
 
       if (existing) {
-        db.run(`
-          UPDATE tracks SET title=?, artist=?, artist_names_json=?, album=?, album_artist=?, album_artist_names_json=?, duration=?, track_number=?, track_total=?, disc_number=?, disc_total=?, year=?, genre=?, genre_names_json=?, artwork_hash=?, format=?, sample_rate=?, bit_depth=?, bitrate=?, channels=?, codec=?, codec_profile=?, is_atmos_joc=?, is_iamf=?, replaygain_track_gain_db=?, replaygain_album_gain_db=?, replaygain_track_gain_scanned=?, replaygain_album_gain_scanned=?, bpm=?, musical_key=?, source_type='local', source_id=NULL, source_track_id=NULL, source_path=NULL, is_available=1, availability_reason=NULL, file_created_at=?, file_created_at_scanned=1, modified_at=?
+        updateTrack ??= db.prepareRun(`
+          UPDATE tracks SET title=?, artist=?, artist_names_json=?, album=?, album_artist=?, album_artist_names_json=?, duration=?, track_number=?, track_total=?, disc_number=?, disc_total=?, year=?, genre=?, genre_names_json=?, artwork_hash=?, format=?, sample_rate=?, bit_depth=?, bitrate=?, channels=?, codec=?, codec_profile=?, is_atmos_joc=?, is_iamf=?, replaygain_track_gain_db=?, replaygain_album_gain_db=?, replaygain_track_gain_scanned=?, replaygain_album_gain_scanned=?, bpm=?, musical_key=?, source_type='local', source_id=NULL, source_track_id=NULL, source_path=NULL, is_available=1, availability_reason=NULL, file_created_at=?, file_created_at_scanned=1, scanned_mtime_ms=?, scanned_size=?, modified_at=?
           WHERE path=?
-        `, [
+        `)
+        updateTrack([
           metadata.title, metadata.artist, metadata.artistNamesJson, metadata.album, metadata.albumArtist, metadata.albumArtistNamesJson,
           metadata.duration, metadata.trackNumber, metadata.trackTotal, metadata.discNumber, metadata.discTotal, metadata.year,
           metadata.genre, metadata.genreNamesJson, metadata.artworkHash, metadata.format, metadata.sampleRate,
           metadata.bitDepth, metadata.bitrate, metadata.channels, metadata.codec, metadata.codecProfile, metadata.isAtmosJoc, metadata.isIamf,
           metadata.replayGainTrackDb, metadata.replayGainAlbumDb, replayGainScanned, replayGainScanned,
-          metadata.bpm, metadata.musicalKey, fileCreatedAt, now, filePath
+          metadata.bpm, metadata.musicalKey, fileCreatedAt, fileStat.mtimeMs, fileStat.size, now, filePath
         ])
         updated++
       } else {
-        db.run(`
-          INSERT INTO tracks (path, title, artist, artist_names_json, album, album_artist, album_artist_names_json, duration, track_number, track_total, disc_number, disc_total, year, genre, genre_names_json, artwork_hash, format, sample_rate, bit_depth, bitrate, channels, codec, codec_profile, is_atmos_joc, is_iamf, replaygain_track_gain_db, replaygain_album_gain_db, replaygain_track_gain_scanned, replaygain_album_gain_scanned, bpm, musical_key, source_type, source_id, source_track_id, source_path, is_available, availability_reason, file_created_at, file_created_at_scanned, sync_session_key, added_at, modified_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', NULL, NULL, NULL, 1, NULL, ?, 1, ?, ?, ?)
-        `, [
+        insertTrack ??= db.prepareRun(`
+          INSERT INTO tracks (path, title, artist, artist_names_json, album, album_artist, album_artist_names_json, duration, track_number, track_total, disc_number, disc_total, year, genre, genre_names_json, artwork_hash, format, sample_rate, bit_depth, bitrate, channels, codec, codec_profile, is_atmos_joc, is_iamf, replaygain_track_gain_db, replaygain_album_gain_db, replaygain_track_gain_scanned, replaygain_album_gain_scanned, bpm, musical_key, source_type, source_id, source_track_id, source_path, is_available, availability_reason, file_created_at, file_created_at_scanned, scanned_mtime_ms, scanned_size, sync_session_key, added_at, modified_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', NULL, NULL, NULL, 1, NULL, ?, 1, ?, ?, ?, ?, ?)
+        `)
+        insertTrack([
           filePath, metadata.title, metadata.artist, metadata.artistNamesJson, metadata.album, metadata.albumArtist, metadata.albumArtistNamesJson,
           metadata.duration, metadata.trackNumber, metadata.trackTotal, metadata.discNumber, metadata.discTotal, metadata.year,
           metadata.genre, metadata.genreNamesJson, metadata.artworkHash, metadata.format, metadata.sampleRate,
           metadata.bitDepth, metadata.bitrate, metadata.channels, metadata.codec, metadata.codecProfile, metadata.isAtmosJoc, metadata.isIamf,
           metadata.replayGainTrackDb, metadata.replayGainAlbumDb, replayGainScanned, replayGainScanned,
-          metadata.bpm, metadata.musicalKey, fileCreatedAt, syncSessionKey, now, now
+          metadata.bpm, metadata.musicalKey, fileCreatedAt, fileStat.mtimeMs, fileStat.size, syncSessionKey, now, now
         ])
         added++
+      }
+      if (diagnosticsEnabled) {
+        trackWriteCount++
+        cumulativeTrackWriteMs += libraryDiagnosticNow() - writeStartedAt
       }
       if (metadata.rating !== undefined && ratingPreferences.enabled) pendingTagRatings.push([filePath, metadata.rating, now])
     } catch (err: unknown) {
       if (isLibraryScanCancelledError(err)) {
         throw err
+      }
+      throwIfScanCancelled(signal)
+      if (!session.verified.has(filePath)) session.failedStats.add(filePath)
+      if (db && readingExisting) {
+        invalidateObservation ??= db.prepareRun('UPDATE tracks SET scanned_size=-1 WHERE path=?', { affectsLibrary: false })
+        invalidateObservation([filePath])
       }
       const issue = createLibraryScanIssue('scan', filePath, err)
       onIssue?.(issue)
@@ -8119,7 +8310,8 @@ export async function scanFolder(
       onProgress?.(processed, files.length, filePath)
     }
   }, { signal })
-  const processingWallMs = diagnosticsEnabled ? libraryDiagnosticNow() - processingStartedAt : 0
+  const folderFinalizeStartedAt = diagnosticsEnabled ? libraryDiagnosticNow() : 0
+  const processingWallMs = diagnosticsEnabled ? folderFinalizeStartedAt - processingStartedAt : 0
 
   throwIfScanCancelled(signal)
   if (pendingTagRatings.length && db) {
@@ -8139,6 +8331,8 @@ export async function scanFolder(
   if (added > 0 || updated > 0 || excludedTrackCount > 0) {
     rebuildDerivedLibraryState()
   }
+  if (mappedRoot && !mappedRoot.scan_mount_path && files.length && !skippedDirs.includes(folderPath)) await rememberScanMount(folderPath)
+  session.completedRoots.add(normalizeComparableFsPath(folderPath))
   if (persist) {
     await saveDatabase()
   }
@@ -8161,6 +8355,12 @@ export async function scanFolder(
       existingFolderRowsIndexed,
       workerCount: scanWorkerCount,
       processingWallMs: roundDiagnosticMs(processingWallMs),
+      folderFinalizeMs: roundDiagnosticMs(libraryDiagnosticNow() - folderFinalizeStartedAt),
+      probeWorkerLimit: session.probeWorkers,
+      fileStatCount,
+      tagReadCount, cumulativeTagReadMs: roundDiagnosticMs(cumulativeTagReadMs),
+      probeCount, cumulativeProbeMs: roundDiagnosticMs(cumulativeProbeMs),
+      artworkOperationCount, trackWriteCount, cumulativeTrackWriteMs: roundDiagnosticMs(cumulativeTrackWriteMs),
       cumulativeFileStatMs: roundDiagnosticMs(cumulativeFileStatMs),
       cumulativeArtworkLookupMs: roundDiagnosticMs(cumulativeArtworkLookupMs),
       cumulativeMetadataParseMs: roundDiagnosticMs(cumulativeMetadataParseMs),
@@ -8219,9 +8419,8 @@ async function collectAudioFiles(
       const issue = createLibraryScanIssue('discovery', currentDir, err)
       options.onIssue?.(issue)
 
-      if (issue.code === 'EACCES' || issue.code === 'EPERM') {
-        skippedDirs.push(currentDir)
-      } else if (issue.code !== 'ENOENT' && issue.code !== 'ENOTDIR') {
+      skippedDirs.push(currentDir)
+      if (!['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR'].includes(issue.code ?? '')) {
         console.warn(`Skipping unreadable directory during scan: ${currentDir}`, err)
       }
       return
@@ -8265,8 +8464,8 @@ interface ResolvedCodecMetadata {
   isAtmosJoc: boolean
 }
 
-let resolvedFfprobeBinaryPath: string | null | undefined
-let resolvedFfmpegBinaryPath: string | null | undefined
+let resolvedFfprobeBinaryPath: Promise<string | null> | undefined
+let resolvedFfmpegBinaryPath: Promise<string | null> | undefined
 
 function execFileAsync(command: string, args: string[], options: ExecFileOptions = {}): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -8289,11 +8488,11 @@ function execFileAsync(command: string, args: string[], options: ExecFileOptions
   })
 }
 
-async function resolveFfprobeBinaryPath(): Promise<string | null> {
-  if (resolvedFfprobeBinaryPath !== undefined) {
-    return resolvedFfprobeBinaryPath
-  }
+function resolveFfprobeBinaryPath(): Promise<string | null> {
+  return resolvedFfprobeBinaryPath ??= findFfprobeBinaryPath()
+}
 
+async function findFfprobeBinaryPath(): Promise<string | null> {
   const isWindows = process.platform === 'win32'
   const executable = `ffprobe${isWindows ? '.exe' : ''}`
   const staticModulePath = await resolveStaticFfprobeBinaryPath()
@@ -8327,22 +8526,20 @@ async function resolveFfprobeBinaryPath(): Promise<string | null> {
     }
     try {
       await execFileAsync(candidate, ['-version'], { timeout: 4000, maxBuffer: 64 * 1024 })
-      resolvedFfprobeBinaryPath = candidate
       return candidate
     } catch {
       // Try next candidate.
     }
   }
 
-  resolvedFfprobeBinaryPath = null
   return null
 }
 
-async function resolveFfmpegBinaryPath(): Promise<string | null> {
-  if (resolvedFfmpegBinaryPath !== undefined) {
-    return resolvedFfmpegBinaryPath
-  }
+function resolveFfmpegBinaryPath(): Promise<string | null> {
+  return resolvedFfmpegBinaryPath ??= findFfmpegBinaryPath()
+}
 
+async function findFfmpegBinaryPath(): Promise<string | null> {
   const isWindows = process.platform === 'win32'
   const executable = `ffmpeg${isWindows ? '.exe' : ''}`
   const staticModulePath = await resolveStaticFfmpegBinaryPath()
@@ -8376,14 +8573,12 @@ async function resolveFfmpegBinaryPath(): Promise<string | null> {
     }
     try {
       await execFileAsync(candidate, ['-version'], { timeout: 4000, maxBuffer: 64 * 1024 })
-      resolvedFfmpegBinaryPath = candidate
       return candidate
     } catch {
       // Try next candidate.
     }
   }
 
-  resolvedFfmpegBinaryPath = null
   return null
 }
 
@@ -8653,7 +8848,8 @@ async function probeAudioMetadataWithFfprobe(
 
 async function resolveCodecMetadata(
   filePath: string,
-  base: { channels: number | null; codec: string | null; codecProfile: string | null }
+  base: { channels: number | null; codec: string | null; codecProfile: string | null },
+  probe = () => probeAudioMetadataWithFfprobe(filePath)
 ): Promise<ResolvedCodecMetadata> {
   let channels = base.channels
   let codec = base.codec
@@ -8661,7 +8857,7 @@ async function resolveCodecMetadata(
   let hints: string[] = []
 
   if (shouldProbeWithFfprobe(filePath, channels, codec, codecProfile)) {
-    const ffprobeMetadata = await probeAudioMetadataWithFfprobe(filePath)
+    const ffprobeMetadata = await probe()
     if (ffprobeMetadata) {
       channels = ffprobeMetadata.channels ?? channels
       codec = ffprobeMetadata.codec ?? codec
@@ -8712,6 +8908,10 @@ interface ExtractedTrackMetadata {
 }
 
 interface ExtractMetadataOptions {
+  session?: LocalScanSession
+  signal?: AbortSignal
+  onTagReadTiming?: (ms: number) => void
+  onProbeTiming?: (ms: number) => void
   folderArtworkCache?: FolderArtworkScanCache
   onFolderArtworkTiming?: (durationMs: number) => void
 }
@@ -8838,40 +9038,64 @@ async function extractIamfMetadata(
 ): Promise<ExtractedTrackMetadata> {
   let duration = 0
   let sampleRate: number | null = null
+  const data = await readFile(filePath, { signal: options.signal })
   try {
-    const stats = collectIamfStreamStats(new Uint8Array(await readFile(filePath)))
+    const stats = collectIamfStreamStats(data)
     if (stats) {
       duration = stats.durationSeconds ?? 0
       sampleRate = stats.sampleRate
     }
   } catch {
-    // Unreadable/corrupt stream: index with filename only; playback surfaces
+    // Malformed stream: index with filename only; playback surfaces
     // the real error.
   }
   return buildIamfTrackMetadata(filePath, options, { duration, sampleRate, format: 'iamf' })
 }
 
-export async function readAudioFileMetadata(filePath: string, overrides?: mm.IOptions): Promise<mm.IAudioMetadata> {
+async function timedMetadataWork<T>(work: () => Promise<T>, report?: (duration: number) => void): Promise<T> {
+  if (!report) return work()
+  const started = libraryDiagnosticNow()
+  try { return await work() }
+  finally { report(libraryDiagnosticNow() - started) }
+}
+
+function runMetadataSubprocess<T>(options: ExtractMetadataOptions, task: () => Promise<T>): Promise<T> {
+  return options.session ? options.session.runSubprocess(task, options.signal) : task()
+}
+
+export function readAudioFileMetadata(filePath: string, overrides?: mm.IOptions): Promise<mm.IAudioMetadata> {
+  return readAudioFileWithFallback(filePath, overrides, {}, () => probeAudioMetadataWithFfprobe(filePath))
+}
+
+async function readAudioFileWithFallback(
+  filePath: string,
+  overrides: mm.IOptions | undefined,
+  options: ExtractMetadataOptions,
+  probe: () => Promise<FfprobeAudioMetadata | null>
+): Promise<mm.IAudioMetadata> {
   try {
-    return await mm.parseFile(filePath, getMusicMetadataParseOptions(filePath, overrides))
+    return await timedMetadataWork(() => mm.parseFile(filePath, getMusicMetadataParseOptions(filePath, overrides)), options.onTagReadTiming)
   } catch (error) {
-    const probe = await probeAudioMetadataWithFfprobe(filePath)
-    if (!probe) throw error
-    const metadata = musicMetadataFromFfprobe(probe)
+    throwIfScanCancelled(options.signal)
+    const result = await probe()
+    if (!result) throw error
+    const metadata = musicMetadataFromFfprobe(result)
     if (!overrides?.skipCovers) {
-      const ffmpeg = await resolveFfmpegBinaryPath()
-      if (ffmpeg) {
-        try {
-          const artwork = await new Promise<Buffer>((resolve, reject) => {
+      try {
+        const artwork = await runMetadataSubprocess(options, () => timedMetadataWork(async () => {
+          const ffmpeg = await resolveFfmpegBinaryPath()
+          if (!ffmpeg) return null
+          return new Promise<Buffer>((resolve, reject) => {
             execFile(ffmpeg, ['-v', 'error', '-nostdin', '-i', filePath, '-map', '0:v:0',
               '-frames:v', '1', '-an', '-c:v', 'mjpeg', '-f', 'image2pipe', '-'],
-            { encoding: 'buffer', windowsHide: true, timeout: 10000, maxBuffer: 8 * 1024 * 1024 },
+            { encoding: 'buffer', windowsHide: true, timeout: 10000, maxBuffer: 8 * 1024 * 1024, signal: options.signal },
             (failure, stdout) => failure ? reject(failure) : resolve(stdout))
           })
-          if (artwork.length > 0) metadata.common.picture = [{ format: 'image/jpeg', data: artwork }]
-        } catch {
-          // An audio file need not contain a picture; folder artwork remains available.
-        }
+        }, options.onFolderArtworkTiming))
+        if (artwork?.length) metadata.common.picture = [{ format: 'image/jpeg', data: artwork }]
+      } catch {
+        throwIfScanCancelled(options.signal)
+        // An audio file need not contain a picture; folder artwork remains available.
       }
     }
     return metadata
@@ -8901,14 +9125,18 @@ async function extractMetadata(
     })
   }
 
-  const metadata = await readAudioFileMetadata(filePath)
+  let probeResult: Promise<FfprobeAudioMetadata | null> | undefined
+  const probe = () => probeResult ??= runMetadataSubprocess(options, () => timedMetadataWork(
+    () => probeAudioMetadataWithFfprobe(filePath, { signal: options.signal }), options.onProbeTiming
+  ))
+  const metadata = await readAudioFileWithFallback(filePath, undefined, options, probe)
   const common = metadata.common
   const format = metadata.format
   const resolvedCodecMetadata = await resolveCodecMetadata(filePath, {
     channels: format.numberOfChannels || null,
     codec: toText(format.codec),
     codecProfile: toText(format.codecProfile)
-  })
+  }, probe)
   const replayGain = replayGainScanEnabled
     ? extractReplayGainDb(metadata)
     : { trackGainDb: null, albumGainDb: null }
@@ -8919,6 +9147,7 @@ async function extractMetadata(
   let artworkHash: string | null = null
   const picture = mm.selectCover(common.picture)
   if (picture && picture.data && picture.data.length > 0) {
+    const artworkStarted = options.onFolderArtworkTiming ? libraryDiagnosticNow() : 0
     // Get MIME type - picture.format should be like "image/jpeg" or "image/png"
     const mimeType = picture.format || 'image/jpeg'
     const formatExt = getImageExtension(mimeType)
@@ -8943,6 +9172,7 @@ async function extractMetadata(
         }
       }
     }
+    options.onFolderArtworkTiming?.(libraryDiagnosticNow() - artworkStarted)
   }
   if (!artworkHash) {
     artworkHash = await resolveMetadataFolderArtworkHash(filePath, options)
@@ -9793,7 +10023,7 @@ async function updateTrackRowFromFileMetadata(trackPath: string): Promise<void> 
   const replayGainScanned = replayGainScanEnabled ? 1 : 0
 
   db.run(`
-    UPDATE tracks SET title=?, artist=?, artist_names_json=?, album=?, album_artist=?, album_artist_names_json=?, duration=?, track_number=?, track_total=?, disc_number=?, disc_total=?, year=?, genre=?, genre_names_json=?, artwork_hash=?, format=?, sample_rate=?, bit_depth=?, bitrate=?, channels=?, codec=?, codec_profile=?, is_atmos_joc=?, is_iamf=?, replaygain_track_gain_db=?, replaygain_album_gain_db=?, replaygain_track_gain_scanned=?, replaygain_album_gain_scanned=?, bpm=?, musical_key=?, source_type='local', source_id=NULL, source_track_id=NULL, source_path=NULL, is_available=1, availability_reason=NULL, file_created_at=?, file_created_at_scanned=1, modified_at=?
+    UPDATE tracks SET title=?, artist=?, artist_names_json=?, album=?, album_artist=?, album_artist_names_json=?, duration=?, track_number=?, track_total=?, disc_number=?, disc_total=?, year=?, genre=?, genre_names_json=?, artwork_hash=?, format=?, sample_rate=?, bit_depth=?, bitrate=?, channels=?, codec=?, codec_profile=?, is_atmos_joc=?, is_iamf=?, replaygain_track_gain_db=?, replaygain_album_gain_db=?, replaygain_track_gain_scanned=?, replaygain_album_gain_scanned=?, bpm=?, musical_key=?, source_type='local', source_id=NULL, source_track_id=NULL, source_path=NULL, is_available=1, availability_reason=NULL, file_created_at=?, file_created_at_scanned=1, scanned_mtime_ms=?, scanned_size=?, modified_at=?
     WHERE path=?
   `, [
     metadata.title, metadata.artist, metadata.artistNamesJson, metadata.album, metadata.albumArtist, metadata.albumArtistNamesJson,
@@ -9801,7 +10031,7 @@ async function updateTrackRowFromFileMetadata(trackPath: string): Promise<void> 
     metadata.genre, metadata.genreNamesJson, metadata.artworkHash, metadata.format, metadata.sampleRate,
     metadata.bitDepth, metadata.bitrate, metadata.channels, metadata.codec, metadata.codecProfile, metadata.isAtmosJoc, metadata.isIamf,
     metadata.replayGainTrackDb, metadata.replayGainAlbumDb, replayGainScanned, replayGainScanned,
-    metadata.bpm, metadata.musicalKey, fileCreatedAt, now, trackPath
+    metadata.bpm, metadata.musicalKey, fileCreatedAt, fileStat.mtimeMs, fileStat.size, now, trackPath
   ])
 }
 
@@ -13948,14 +14178,47 @@ export async function cleanupMissingTracks(options: ScanWriteOptions = {}): Prom
     : null
 
   const filesystemValidationStartedAt = libraryDiagnosticNow()
+  const session = options.session
+  const roots = new Map<string, string>()
+  for (const path of [...getLibraryFolders().map(folder => folder.path), ...(session?.roots ?? [])]) {
+    roots.set(normalizeComparableFsPath(path), path)
+  }
+  // Resolve once per directory. The closest mapped root owns the row, including
+  // nested mounts that could be offline while their parent is accessible.
+  const rootByDirectory = new Map<string, string | null>()
+  function owner(directory: string): string | null {
+    const root = roots.get(directory)
+    if (root) return root
+    if (rootByDirectory.has(directory)) return rootByDirectory.get(directory)!
+    const parent = dirname(directory)
+    const result = parent === directory ? null : owner(parent)
+    rootByDirectory.set(directory, result)
+    return result
+  }
+  const canValidateDirectory = new Map<string, boolean>()
+  function covered(directory: string): boolean {
+    if (!session) return true
+    if (session.unreadable.has(directory)) return false
+    if (roots.has(directory)) return session.completedRoots.has(directory)
+    if (canValidateDirectory.has(directory)) return canValidateDirectory.get(directory)!
+    const parent = dirname(directory)
+    const result = parent !== directory && covered(parent)
+    canValidateDirectory.set(directory, result)
+    return result
+  }
+  const physicalRootsToCheck = new Set<string>()
+  let filesystemStatCount = 0
   for (const track of tracks) {
     throwIfScanCancelled(signal)
+    const verified = session?.verified.get(track.path)
+    if (!verified && (session?.failedStats.has(track.path) || !covered(normalizeComparableFsPath(dirname(track.path))))) continue
     if (isAppleDoubleFileName(basename(track.path))) {
       appleDoubleTracks.push(track)
       continue
     }
     try {
-      const trackStat = await stat(track.path)
+      if (!verified) filesystemStatCount++
+      const trackStat = verified ?? await stat(track.path)
       survivingTrackIds.add(track.id)
       if (caseFoldedGroups) {
         const key = normalizeComparableFsPath(track.path)
@@ -13968,6 +14231,8 @@ export async function cleanupMissingTracks(options: ScanWriteOptions = {}): Prom
       const code = getErrorCode(err)
       if (code === 'ENOENT' || code === 'ENOTDIR') {
         missingTracks.push(track)
+        const root = owner(normalizeComparableFsPath(dirname(track.path)))
+        if (root) physicalRootsToCheck.add(root)
       } else {
         filesystemErrorCount += 1
         onIssue?.(createLibraryScanIssue('cleanup', track.path, err))
@@ -13975,6 +14240,28 @@ export async function cleanupMissingTracks(options: ScanWriteOptions = {}): Prom
       }
     }
   }
+  // ENOENT for every file is also what a disconnected drive looks like. Check
+  // the root immediately before treating candidate paths as removed.
+  const offlineRoots = new Set<string>()
+  for (const root of physicalRootsToCheck) {
+    try {
+      const folder = db.get<{ scan_mount_path: string | null }>('SELECT scan_mount_path FROM folders WHERE path=?', [root])
+      // A v1 library may first open with its USB/NAS mount already gone. An
+      // empty leftover directory cannot establish the identity of that volume.
+      const unverifiedLegacyRoot = folder?.scan_mount_path === null && !tracks.some(track =>
+        survivingTrackIds.has(track.id) && owner(normalizeComparableFsPath(dirname(track.path))) === root)
+      if (unverifiedLegacyRoot || !(await stat(root)).isDirectory()
+        || (folder?.scan_mount_path && !await scanMountIsPresent(folder.scan_mount_path))) {
+        offlineRoots.add(root)
+      }
+    } catch (error) {
+      offlineRoots.add(root)
+      onIssue?.(createLibraryScanIssue('cleanup', root, error))
+    }
+  }
+  const confirmedMissing = offlineRoots.size
+    ? missingTracks.filter(track => !offlineRoots.has(owner(normalizeComparableFsPath(dirname(track.path))) ?? ''))
+    : missingTracks
   const filesystemValidationMs = libraryDiagnosticNow() - filesystemValidationStartedAt
 
   throwIfScanCancelled(signal)
@@ -14009,7 +14296,7 @@ export async function cleanupMissingTracks(options: ScanWriteOptions = {}): Prom
       }
     }
 
-    if (missingTracks.length > 0) {
+    if (confirmedMissing.length > 0) {
       const survivingTracks = readAllTrackRowsUnordered().filter((track) => (
         track.source_type === 'local'
         && track.is_available === 1
@@ -14018,7 +14305,7 @@ export async function cleanupMissingTracks(options: ScanWriteOptions = {}): Prom
       const survivingLookup = buildPlaylistImportLookupIndex(survivingTracks)
       const survivorByPath = new Map(survivingTracks.map((track) => [track.path, track]))
 
-      for (const track of missingTracks) {
+      for (const track of confirmedMissing) {
         throwIfScanCancelled(signal)
         let match = matchTrackReference({
           path: track.path,
@@ -14063,8 +14350,9 @@ export async function cleanupMissingTracks(options: ScanWriteOptions = {}): Prom
           totalMs: roundDiagnosticMs(libraryDiagnosticNow() - totalStartedAt),
           queryMs: roundDiagnosticMs(queryMs),
           localTrackCount: tracks.length,
+          filesystemStatCount,
           filesystemValidationMs: roundDiagnosticMs(filesystemValidationMs),
-          filesystemMissingCount: missingTracks.length,
+          filesystemMissingCount: confirmedMissing.length,
           filesystemErrorCount,
           appleDoubleTrackDeleteCount,
           caseDuplicateMergeCount,

@@ -256,7 +256,7 @@ export default function FolderSettings({ isOpen, onClose }: FolderSettingsProps)
     return map
   }, [lastScanIssueLog, folderWarnings])
 
-  // Set of node keys that are directly inaccessible (EACCES/EPERM)
+  // Set of node keys that are inaccessible during the last scan
   const inaccessibleNodeKeys = useMemo(() => {
     const set = new Set<string>()
     for (const [rootFolder, warningPaths] of Object.entries(folderWarnings)) {
@@ -582,7 +582,7 @@ export default function FolderSettings({ isOpen, onClose }: FolderSettingsProps)
             </span>
           )}
           {isInaccessible && (
-            <span className="folder-tree-badge inaccessible" title="Permission denied — cannot read this folder">Inaccessible</span>
+            <span className="folder-tree-badge inaccessible" title="Astra could not read this folder during the last scan">Inaccessible</span>
           )}
           {issueCount > 0 && (
             <span className="folder-tree-issue-count" title={`${issueCount} scan error${issueCount !== 1 ? 's' : ''} in this folder`}>

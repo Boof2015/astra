@@ -1937,6 +1937,9 @@ test('force scan rewrites unchanged local metadata that incremental scan skips',
   await mkdir(musicDir)
   await writeTaggedWavFixture(trackPath, 'Initial Title', 'Initial Artist')
 
+  // Use a timestamp representable by utimes on every supported filesystem.
+  const stamp = new Date('2020-01-01T00:00:00Z')
+  await utimes(trackPath, stamp, stamp)
   const initialScan = await library.scanFolder(musicDir, undefined, { diagnostics: true })
   assert.equal(initialScan.added, 1)
   assert.equal(initialScan.updated, 0)
@@ -1965,6 +1968,201 @@ test('force scan rewrites unchanged local metadata that incremental scan skips',
   assert.equal(forceScan.diagnostics.reparseReasonCounts.force_mode, 1)
   assert.equal(library.getTrackByPath(trackPath)?.title, 'Updated Title')
   assert.equal(library.getTrackByPath(trackPath)?.artist, 'Updated Artist')
+})
+
+test('scanner v2 seeds legacy observations without parsing, detects older timestamps and size-only changes, and retries failures', async t => {
+  const dir = await setupEmptyLibrary(t)
+  const music = join(dir, 'music')
+  const path = join(music, 'test.wav')
+  await mkdir(music)
+  await writeTaggedWavFixture(path, 'First title', 'Artist')
+  const initial = new Date('2020-01-01')
+  await utimes(path, initial, initial)
+  await library.scanFolder(music)
+  withDirectLibraryDb(dir, db => {
+    db.prepare('UPDATE tracks SET scanned_mtime_ms=NULL, scanned_size=NULL WHERE path=?').run(path)
+  })
+  const scan = () => library.scanFolder(music, undefined, { diagnostics: true })
+  const upgrade = await scan()
+  assert.equal(upgrade.diagnostics.tagReadCount, 0)
+  assert.equal(upgrade.diagnostics.trackWriteCount, 1)
+  assert.equal((await scan()).diagnostics.trackWriteCount, 0)
+
+  const older = new Date('2015-01-01')
+  await writeTaggedWavFixture(path, 'Other title', 'Artist')
+  await utimes(path, older, older)
+  assert.equal((await scan()).updated, 1)
+  assert.equal(library.getTrackByPath(path)?.title, 'Other title')
+  await writeTaggedWavFixture(path, 'A much longer title', 'Artist')
+  await utimes(path, older, older)
+  assert.equal((await scan()).updated, 1)
+  // The indexed file goes away between stat and opening the tags, then returns
+  // with the identical size and timestamp. Its previously good metadata must survive.
+  const fs = require('node:fs/promises')
+  const originalStat = fs.stat
+  fs.stat = async (target: string, ...args: unknown[]) => {
+    const result = await originalStat(target, ...args)
+    if (target === path) await rename(path, path + '.away')
+    return result
+  }
+  syncBuiltinESMExports()
+  try {
+    assert.equal((await library.scanFolder(music, undefined, { mode: 'force' })).errors, 1)
+    assert.equal(library.getTrackByPath(path)?.title, 'A much longer title')
+  } finally {
+    fs.stat = originalStat
+    syncBuiltinESMExports()
+    await rename(path + '.away', path)
+  }
+  assert.equal((await scan()).updated, 1)
+  assert.equal((await scan()).diagnostics.tagReadCount, 0)
+})
+
+test('scan cleanup verifies only missing candidates, preserves inaccessible and unscanned trees, and indexes once across roots', async t => {
+  const dir = await setupEmptyLibrary(t)
+  const roots = ['present', 'offline', 'unscanned'].map(name => join(dir, name))
+  const blocked = join(roots[0], 'blocked')
+  const kept = join(roots[0], 'keep.wav')
+  const gone = join(roots[0], 'gone.wav')
+  const protectedTracks = [join(blocked, 'track.wav'), join(roots[1], 'track.wav'), join(roots[2], 'track.wav')]
+  for (const root of [...roots, blocked]) await mkdir(root)
+  for (const path of [kept, gone, ...protectedTracks]) await writeTaggedWavFixture(path, path, 'Artist')
+  for (const root of roots) {
+    await library.addLibraryFolder(root)
+    await library.scanFolder(root)
+  }
+  await rm(gone)
+  await rm(protectedTracks[2])
+  await rename(roots[1], roots[1] + '-unmounted')
+  // Simulate permission failure even when the tests run as root.
+  const fs = require('node:fs/promises')
+  const realReaddir = fs.readdir
+  fs.readdir = (path: string, ...args: unknown[]) => path === blocked
+    ? Promise.reject(Object.assign(new Error('Access denied'), { code: 'EACCES' }))
+    : realReaddir(path, ...args)
+  syncBuiltinESMExports()
+  try {
+    const session = library.createLocalScanSession(roots.slice(0, 2))
+    const opts = { session, diagnostics: true }
+    const first = await library.scanFolder(roots[0], undefined, opts)
+    assert.equal(first.diagnostics.fileStatCount, 1)
+    assert.ok(first.skippedDirs.includes(blocked))
+    const second = await library.scanFolder(roots[1], undefined, opts)
+    assert.equal(second.diagnostics.existingRowsVisited, 0)
+    assert.ok(second.skippedDirs.includes(roots[1]))
+    const cleanup: library.LibraryCleanupDiagnostics[] = []
+    assert.equal(await library.cleanupMissingTracks({ session, onCleanupDiagnostics: d => cleanup.push(d) }), 1)
+    assert.equal(cleanup[0].filesystemStatCount, 1)
+    assert.deepEqual(getStoredTrackPaths(dir).sort(), [kept, ...protectedTracks].sort())
+    // Startup cleanup must also keep the disconnected mapped root.
+    await library.cleanupMissingTracks()
+    assert.ok(library.getTrackByPath(protectedTracks[1]))
+  } finally {
+    fs.readdir = realReaddir
+    syncBuiltinESMExports()
+  }
+})
+
+test('an unmounted filesystem that leaves an empty mount directory preserves its tracks', async t => {
+  const dir = await setupEmptyLibrary(t)
+  const root = join(dir, 'volume')
+  const track = join(root, 'track.wav')
+  await mkdir(root)
+  await writeTaggedWavFixture(track, 'Removable', 'Artist')
+  await library.addLibraryFolder(root)
+  // Simulate a volume boundary during the initial scan.
+  const fs = require('node:fs/promises')
+  const realStat = fs.stat
+  fs.stat = async (path: string, ...args: unknown[]) => {
+    const result = await realStat(path, ...args)
+    if (path === root || path === track) result.dev++
+    return result
+  }
+  syncBuiltinESMExports()
+  try { assert.equal((await library.scanFolder(root)).added, 1) }
+  finally { fs.stat = realStat; syncBuiltinESMExports() }
+  await rm(track)
+  const session = library.createLocalScanSession([root])
+  assert.deepEqual((await library.scanFolder(root, undefined, { session })).skippedDirs, [root])
+  assert.equal(await library.cleanupMissingTracks({ session }), 0)
+  assert.equal(await library.cleanupMissingTracks(), 0)
+  assert.ok(library.getTrackByPath(track))
+  // Upgrade while the drive is away: the legacy DB cannot yet identify its mount.
+  withDirectLibraryDb(dir, db => db.prepare('UPDATE folders SET scan_mount_path=NULL').run())
+  assert.equal(await library.cleanupMissingTracks(), 0)
+  const upgrade = library.createLocalScanSession([root])
+  await library.scanFolder(root, undefined, { session: upgrade })
+  assert.equal(await library.cleanupMissingTracks({ session: upgrade }), 0)
+})
+
+test('a fallback read shares one subprocess probe with codec detection', async t => {
+  const dir = await setupEmptyLibrary(t)
+  const root = join(dir, 'music')
+  const path = join(root, 'fallback.m4a')
+  await mkdir(root)
+  await writeTaggedWavFixture(path, 'Fallback title', 'Fallback artist')
+  // Make the primary tag reader fail; the external probe can still open the file.
+  const fs = require('node:fs/promises')
+  const originalOpen = fs.open
+  let primaryFailed = false
+  fs.open = (file: string, ...args: unknown[]) => {
+    if (file !== path) return originalOpen(file, ...args)
+    primaryFailed = true
+    throw new Error('Simulated parser open failure')
+  }
+  syncBuiltinESMExports()
+  try {
+    const result = await library.scanFolder(root, undefined, { diagnostics: true })
+    assert.ok(primaryFailed)
+    assert.equal(result.errors, 0)
+    assert.equal(result.diagnostics.tagReadCount, 1)
+    assert.equal(result.diagnostics.probeCount, 1)
+    const track = library.getTrackByPath(path)
+    assert.equal(track?.title, 'Fallback title')
+    assert.equal(track?.artist, 'Fallback artist')
+    assert.equal(track?.codec, 'pcm_s16le')
+  } finally {
+    fs.open = originalOpen
+    syncBuiltinESMExports()
+  }
+})
+
+test('overlapping mapped roots read each physical path once, including when their casing differs', async t => {
+  const { userDataDir, musicDir, trackPath } = await setupCasingRenameFixture(t)
+  const child = join(musicDir, await isCaseInsensitiveFsDir(musicDir) ? 'ARTIST' : 'artist')
+  const session = library.createLocalScanSession([musicDir, child])
+  const options = { session, mode: 'force' as const, diagnostics: true }
+  const parent = await library.scanFolder(musicDir, undefined, options)
+  const nested = await library.scanFolder(child, undefined, options)
+  assert.equal(parent.diagnostics.metadataParsedFileCount, 1)
+  assert.equal(nested.diagnostics.existingRowsVisited, 0)
+  assert.equal(nested.diagnostics.metadataParsedFileCount, 0)
+  assert.equal(await library.cleanupMissingTracks({ session }), 0)
+  assert.deepEqual(getStoredTrackPaths(userDataDir), [trackPath])
+})
+
+test('cancel drains in-flight scan workers before rollback and an immediate retry', async t => {
+  const dir = await setupEmptyLibrary(t)
+  const music = join(dir, 'music')
+  await mkdir(music)
+  for (let i = 0; i < 18; i++) await writeTaggedWavFixture(join(music, i + '.wav'), 'Track ' + i, 'Artist')
+  const signal = new AbortController()
+  let finished = 0
+  library.beginLibraryWriteTransaction()
+  try {
+    await assert.rejects(library.scanFolder(music, () => {
+      finished++
+      signal.abort()
+    }, { session: library.createLocalScanSession([music], { fileWorkers: 4, probeWorkers: 1 }), signal: signal.signal, persist: false }),
+    library.isLibraryScanCancelledError)
+  } finally { library.rollbackLibraryWriteTransaction() }
+  const atRollback = finished
+  assert.ok(atRollback > 0 && atRollback <= 4)
+  assert.equal(getStoredTrackPaths(dir).length, 0)
+  const retry = await library.scanFolder(music)
+  assert.equal(retry.added, 18)
+  assert.equal(retry.errors, 0)
+  assert.equal(finished, atRollback)
 })
 
 test('incremental scans check missing optional metadata once without reparsing legitimate absences forever', async (t) => {

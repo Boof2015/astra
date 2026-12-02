@@ -9020,7 +9020,7 @@ function createLibraryScanIssueCollector(limit = LIBRARY_SCAN_ISSUE_LOG_LIMIT): 
 }
 
 function createLibraryScanAbortController(): AbortController {
-  if (activeLibraryScanAbortController && !activeLibraryScanAbortController.signal.aborted) {
+  if (activeLibraryScanAbortController) {
     throw new Error('A library scan is already in progress.')
   }
 
@@ -9047,6 +9047,7 @@ async function runLibraryScanOperation<T>(
     transactionStarted = true
 
     const result = await operation(controller.signal)
+    if (controller.signal.aborted) throw new library.LibraryScanCancelledError()
 
     const commitStartedAt = mainDiagnosticNow()
     library.commitLibraryWriteTransaction()
@@ -9992,6 +9993,7 @@ ipcMain.handle(
     let syncSessionSucceeded = false
     try {
       const result = await runLibraryScanOperation(async (signal) => {
+        const session = library.createLocalScanSession([folderPath])
         const onIssue = (issue: library.LibraryScanIssue) => {
           issueCollector.record(issue, folderPath)
         }
@@ -10007,7 +10009,7 @@ ipcMain.handle(
           const completedScan = await library.scanFolder(
             folderPath,
             createLibraryScanProgressReporter(),
-            { signal, persist: false, onIssue, syncSessionKey, diagnostics: Boolean(diagnosticResultRunId) }
+            { signal, session, persist: false, onIssue, syncSessionKey, diagnostics: Boolean(diagnosticResultRunId) }
           )
           scanResult = completedScan
           logFolderScanDiagnostics(operationKind, diagnosticRunId, 0, 1, completedScan)
@@ -10024,6 +10026,7 @@ ipcMain.handle(
         let removed = 0
         try {
           removed = await library.cleanupMissingTracks({
+            session,
             signal,
             persist: false,
             onIssue,
@@ -10130,6 +10133,7 @@ ipcMain.handle('library:rescan', async () => {
   try {
     const result = await runLibraryScanOperation(async (signal) => {
       const folders = library.getLibraryFolders()
+      const session = library.createLocalScanSession(folders.map(folder => folder.path))
       let totalAdded = 0
       let totalUpdated = 0
       let totalErrors = 0
@@ -10146,6 +10150,7 @@ ipcMain.handle('library:rescan', async () => {
 
         try {
           const scanResult = await library.scanFolder(folder.path, createLibraryScanProgressReporter(), {
+            session,
             signal,
             persist: false,
             onIssue: onFolderIssue,
@@ -10176,6 +10181,7 @@ ipcMain.handle('library:rescan', async () => {
       let removed = 0
       try {
         removed = await library.cleanupMissingTracks({
+          session,
           signal,
           persist: false,
           onIssue: (issue) => issueCollector.record(issue),
@@ -10268,6 +10274,7 @@ ipcMain.handle('library:forceRescanAll', async () => {
   try {
     const result = await runLibraryScanOperation(async (signal) => {
       const folders = library.getLibraryFolders()
+      const session = library.createLocalScanSession(folders.map(folder => folder.path))
       let totalAdded = 0
       let totalUpdated = 0
       let totalErrors = 0
@@ -10284,6 +10291,7 @@ ipcMain.handle('library:forceRescanAll', async () => {
 
         try {
           const scanResult = await library.scanFolder(folder.path, createLibraryScanProgressReporter(), {
+            session,
             signal,
             persist: false,
             onIssue: onFolderIssue,
@@ -10313,6 +10321,7 @@ ipcMain.handle('library:forceRescanAll', async () => {
       let removed = 0
       try {
         removed = await library.cleanupMissingTracks({
+          session,
           signal,
           persist: false,
           onIssue: (issue) => issueCollector.record(issue),
