@@ -2095,6 +2095,43 @@ test('an unmounted filesystem that leaves an empty mount directory preserves its
   assert.equal(await library.cleanupMissingTracks({ session: upgrade }), 0)
 })
 
+test('import and force scans read native FLAC stream information without a subprocess', async t => {
+  const dir = await setupEmptyLibrary(t)
+  const root = join(dir, 'music')
+  const path = join(root, 'track.FLAC')
+  await mkdir(root)
+  const fixture = await readFile(new URL('./test-fixtures/embedded-enhanced-lrc.flac.base64', import.meta.url), 'utf8')
+  await writeFile(path, Buffer.from(fixture, 'base64'))
+  for (const mode of ['incremental', 'force'] as const) {
+    const result = await library.scanFolder(root, undefined, { mode, diagnostics: true })
+    assert.equal(result.errors, 0)
+    assert.equal(result.diagnostics.tagReadCount, 1)
+    assert.equal(result.diagnostics.probeCount, 0)
+    const track = library.getTrackByPath(path)
+    assert.ok(track)
+    assert.equal(track.codec, 'flac')
+    assert.equal(track.codec_profile, null)
+    assert.equal(track.channels, 1)
+    assert.equal(track.sample_rate, 8000)
+    assert.equal(track.bit_depth, 16)
+    assert.equal(track.is_atmos_joc, 0)
+  }
+})
+
+test('a FLAC extension alone does not suppress codec probing', async t => {
+  const dir = await setupEmptyLibrary(t)
+  const root = join(dir, 'music')
+  const path = join(root, 'mislabeled.flac')
+  await mkdir(root)
+  await writeTaggedWavFixture(path, 'Mislabeled WAV', 'Artist')
+  const result = await library.scanFolder(root, undefined, { diagnostics: true })
+  assert.equal(result.errors, 0)
+  assert.equal(result.diagnostics.probeCount, 1)
+  const track = library.getTrackByPath(path)
+  assert.equal(track?.title, 'Mislabeled WAV')
+  assert.equal(track?.codec, 'pcm_s16le')
+})
+
 test('a fallback read shares one subprocess probe with codec detection', async t => {
   const dir = await setupEmptyLibrary(t)
   const root = join(dir, 'music')

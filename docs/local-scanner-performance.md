@@ -74,7 +74,7 @@ The external drive used USB and exFAT. Before each run marked **after remount**,
 
 The paired HDD force scans took 49.36–49.67 s with v1 and 49.71 s with v2. The physical disk transferred about 1,508 MB during each run. Without a remount the HDD repeat force scans varied widely, from 21.2–39.0 s on v1 and 21.1–47.3 s on v2. Device traffic also varied, from 137–1,435 MB across those repeat scans. The after-remount pairs give the more consistent comparison.
 
-For unchanged HDD scans after remounting, missing-track cleanup fell from 21.3 ms to 3.8 ms. V1 rechecked 1,850 file paths in cleanup and v2 rechecked zero. For force scans after remounting, more than 99% of elapsed time went to processing files in both versions. V2 requested 1,826 external audio probes per force scan. All 1,731 FLACs ended up with an empty codec profile. The scanner currently treats a missing profile as a reason to run a probe.
+For unchanged HDD scans after remounting, missing-track cleanup fell from 21.3 ms to 3.8 ms. V1 rechecked 1,850 file paths in cleanup and v2 rechecked zero. For force scans after remounting, more than 99% of elapsed time went to processing files in both versions. V2 at `730386a` requested 1,826 external audio probes per force scan. All 1,731 FLACs ended up with an empty codec profile. That version treated a missing profile as a reason to run a probe.
 
 Every measured scan produced the same digest of relative paths, tags, duration, codec and channel properties, artwork hashes and ReplayGain fields across both versions and drives. Both modes returned zero scan errors. Each unchanged scan parsed zero tracks. Each force scan parsed all 1,850.
 
@@ -88,6 +88,25 @@ The same v2 force scan ran with lower file and subprocess limits, with a fresh r
 | 2 | 2 | 1 | 54.79 s | 1,508 MB |
 | 4 | 4 | 1 | 49.69 s | 1,508 MB |
 | 8 | 6 | 2 | 49.71 s | 1,508 MB |
+
+## Skipping redundant native FLAC probes
+
+We reran scanner v2 at `730386a` and compared it with a change to codec detection on the same 1,850-file library. Both used eight file workers and six subprocess slots. The tag reader verifies the native FLAC header and reads the codec, channel count and sample rate from its STREAMINFO block. When those fields are present and valid on a FLAC file, the scanner can store the usual `flac` codec value and leave the profile empty. It still reads tags and embedded artwork on every force scan. Mislabeled files and parser failures retain their probe fallback.
+
+| Workload | Runs per version | Total before | Total after | File processing before | File processing after |
+|---|---:|---:|---:|---:|---:|
+| HDD, initial import after remount | 1 | 50.08 s | 37.50 s | 49.32 s | 37.16 s |
+| HDD, force after remount | 2 | 48.94 s | 37.12 s | 48.68 s | 36.93 s |
+| HDD, unchanged after remount | 1 | 116 ms | 144 ms | 55 ms | 45 ms |
+| SSD, initial import | 1 | 3.57 s | 1.82 s | 3.47 s | 1.73 s |
+| SSD, repeat force scan | 3 | 3.16 s | 1.77 s | 3.07 s | 1.68 s |
+| SSD, repeat unchanged scan | 3 | 45 ms | 44 ms | 11 ms | 11 ms |
+
+The HDD force pairs ran in opposite orders after clean remounts. Median physical disk traffic fell from 1,508 MB to 786 MB. The SSD stayed mounted and its repeat force scans used a warm filesystem cache. Every force scan parsed 1,850 files. The change eliminated 1,731 of 1,826 probes (94.8%). Unchanged scans parsed zero files and launched zero probes in both versions.
+
+The two versions produced identical per-track metadata on both drives, including tags, artwork hashes, ReplayGain, audio properties, all 12 Atmos identifications and all four IAMF identifications. Every scan finished with zero errors. The tag reader alone reported the correct channel count on all 1,731 native FLACs, including the six- and eight-channel files. Its codec name differed from the stored one only in capitalization.
+
+All 95 remaining probes contributed information on this library. For 77 AAC files they supplied the profile (75 LC and two HE-AAC). For 12 Dolby Digital Plus files they identified six channels and Atmos where the tag reader reported two channels and no codec. Five WAVs gained the specific PCM encoding, and one Opus file needed fallback to identify the codec and channels.
 
 ## Reproducing the synthetic benchmark
 

@@ -8848,12 +8848,23 @@ async function probeAudioMetadataWithFfprobe(
 
 async function resolveCodecMetadata(
   filePath: string,
-  base: { channels: number | null; codec: string | null; codecProfile: string | null },
+  format: mm.IFormat | undefined,
   probe = () => probeAudioMetadataWithFfprobe(filePath)
 ): Promise<ResolvedCodecMetadata> {
-  let channels = base.channels
-  let codec = base.codec
-  let codecProfile = base.codecProfile
+  let channels = format?.numberOfChannels || null
+  let codec = toText(format?.codec)
+  let codecProfile = toText(format?.codecProfile)
+
+  // The native FLAC reader sets these fields only after reading STREAMINFO.
+  // It has no codec profile to recover. Keep the spelling used in existing rows.
+  if (
+    format?.container === 'FLAC' && codec === 'FLAC' && extname(filePath).toLowerCase() === '.flac'
+    && channels !== null && Number.isInteger(channels) && channels >= 1 && channels <= 8
+    && (format.sampleRate ?? 0) > 0
+  ) {
+    return { channels, codec: 'flac', codecProfile, isAtmosJoc: false }
+  }
+
   let hints: string[] = []
 
   if (shouldProbeWithFfprobe(filePath, channels, codec, codecProfile)) {
@@ -9132,11 +9143,7 @@ async function extractMetadata(
   const metadata = await readAudioFileWithFallback(filePath, undefined, options, probe)
   const common = metadata.common
   const format = metadata.format
-  const resolvedCodecMetadata = await resolveCodecMetadata(filePath, {
-    channels: format.numberOfChannels || null,
-    codec: toText(format.codec),
-    codecProfile: toText(format.codecProfile)
-  }, probe)
+  const resolvedCodecMetadata = await resolveCodecMetadata(filePath, format, probe)
   const replayGain = replayGainScanEnabled
     ? extractReplayGainDb(metadata)
     : { trackGainDb: null, albumGainDb: null }
@@ -9316,28 +9323,20 @@ function getGenreBackfillCandidatePaths(): string[] {
 async function backfillTrackAudioMetadata(path: string): Promise<void> {
   if (!db) return
 
-  let baseChannels: number | null = null
-  let baseCodec: string | null = null
-  let baseCodecProfile: string | null = null
+  let format: mm.IFormat | undefined
   let bpm: number | null = null
   let musicalKey: string | null = null
 
   try {
     const metadata = await mm.parseFile(path, getMusicMetadataParseOptions(path))
-    baseChannels = metadata.format.numberOfChannels || null
-    baseCodec = toText(metadata.format.codec)
-    baseCodecProfile = toText(metadata.format.codecProfile)
+    format = metadata.format
     bpm = extractBpm(metadata)
     musicalKey = extractMusicalKey(metadata)
   } catch {
     // We'll still attempt ffprobe-only resolution below.
   }
 
-  const resolvedCodecMetadata = await resolveCodecMetadata(path, {
-    channels: baseChannels,
-    codec: baseCodec,
-    codecProfile: baseCodecProfile
-  })
+  const resolvedCodecMetadata = await resolveCodecMetadata(path, format)
 
   db.run(
     "UPDATE tracks SET channels = ?, codec = ?, codec_profile = ?, is_atmos_joc = ?, bpm = ?, musical_key = ? WHERE path = ? AND source_type = 'local'",
