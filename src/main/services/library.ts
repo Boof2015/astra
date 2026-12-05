@@ -17,7 +17,8 @@ import {
   resolveImportedPlaylistEntryPaths,
   stripPlaylistEntryOuterQuotes
 } from './playlistPathResolver'
-import { getMusicMetadataParseOptions, musicMetadataFromFfprobe } from '../utils/musicMetadata'
+import { getMusicMetadataParseOptions, musicMetadataFromFfprobe, normalizeLocalAudioTags, verifiedLocalCodec } from '../utils/musicMetadata'
+import { artworkMimeFromHeader, selectEmbeddedCover } from '../utils/embeddedCover'
 import { compareBaseLocaleText } from '../../shared/localeSort'
 import { collectIamfStreamStats } from '../../shared/iamf/obuWalker'
 import { mp4HasIamfTrack, readMp4DurationSeconds } from '../../shared/iamf/mp4'
@@ -8855,15 +8856,8 @@ async function resolveCodecMetadata(
   let codec = toText(format?.codec)
   let codecProfile = toText(format?.codecProfile)
 
-  // The native FLAC reader sets these fields only after reading STREAMINFO.
-  // It has no codec profile to recover. Keep the spelling used in existing rows.
-  if (
-    format?.container === 'FLAC' && codec === 'FLAC' && extname(filePath).toLowerCase() === '.flac'
-    && channels !== null && Number.isInteger(channels) && channels >= 1 && channels <= 8
-    && (format.sampleRate ?? 0) > 0
-  ) {
-    return { channels, codec: 'flac', codecProfile, isAtmosJoc: false }
-  }
+  const verifiedCodec = verifiedLocalCodec(filePath, format)
+  if (verifiedCodec) return { channels, codec: verifiedCodec, codecProfile, isAtmosJoc: false }
 
   let hints: string[] = []
 
@@ -9085,7 +9079,8 @@ async function readAudioFileWithFallback(
   probe: () => Promise<FfprobeAudioMetadata | null>
 ): Promise<mm.IAudioMetadata> {
   try {
-    return await timedMetadataWork(() => mm.parseFile(filePath, getMusicMetadataParseOptions(filePath, overrides)), options.onTagReadTiming)
+    const parsed = await timedMetadataWork(() => mm.parseFile(filePath, getMusicMetadataParseOptions(filePath, overrides)), options.onTagReadTiming)
+    return normalizeLocalAudioTags(parsed)
   } catch (error) {
     throwIfScanCancelled(options.signal)
     const result = await probe()
@@ -9109,7 +9104,7 @@ async function readAudioFileWithFallback(
         // An audio file need not contain a picture; folder artwork remains available.
       }
     }
-    return metadata
+    return normalizeLocalAudioTags(metadata)
   }
 }
 
@@ -9150,11 +9145,10 @@ async function extractMetadata(
   const bpm = extractBpm(metadata)
   const musicalKey = extractMusicalKey(metadata)
 
-  // Extract and save artwork using selectCover for best image selection
   let artworkHash: string | null = null
-  const picture = mm.selectCover(common.picture)
-  if (picture && picture.data && picture.data.length > 0) {
-    const artworkStarted = options.onFolderArtworkTiming ? libraryDiagnosticNow() : 0
+  const artworkStarted = options.onFolderArtworkTiming ? libraryDiagnosticNow() : 0
+  const picture = await selectEmbeddedCover(metadata)
+  if (picture) {
     // Get MIME type - picture.format should be like "image/jpeg" or "image/png"
     const mimeType = picture.format || 'image/jpeg'
     const formatExt = getImageExtension(mimeType)
@@ -9179,8 +9173,8 @@ async function extractMetadata(
         }
       }
     }
-    options.onFolderArtworkTiming?.(libraryDiagnosticNow() - artworkStarted)
   }
+  if (common.picture?.length) options.onFolderArtworkTiming?.(libraryDiagnosticNow() - artworkStarted)
   if (!artworkHash) {
     artworkHash = await resolveMetadataFolderArtworkHash(filePath, options)
   }
@@ -9354,7 +9348,7 @@ async function backfillTrackAudioMetadata(path: string): Promise<void> {
 
 async function backfillTrackArtistCreditMetadata(path: string): Promise<void> {
   if (!db) return
-  const metadata = await mm.parseFile(path, getMusicMetadataParseOptions(path, { skipCovers: true }))
+  const metadata = normalizeLocalAudioTags(await mm.parseFile(path, getMusicMetadataParseOptions(path, { skipCovers: true })))
   const artistNames = normalizeArtistNames(metadata.common.artists ?? [])
   const albumArtistNames = normalizeArtistNames(metadata.common.albumartists ?? [])
 
@@ -9745,43 +9739,6 @@ function getImageExtension(mimeType: string): string {
   return '.jpg' // Default to jpg for jpeg and unknown types
 }
 
-function detectImageExtensionFromBytes(data: Uint8Array): string {
-  if (data.length >= 8) {
-    if (
-      data[0] === 0x89 &&
-      data[1] === 0x50 &&
-      data[2] === 0x4e &&
-      data[3] === 0x47 &&
-      data[4] === 0x0d &&
-      data[5] === 0x0a &&
-      data[6] === 0x1a &&
-      data[7] === 0x0a
-    ) {
-      return '.png'
-    }
-  }
-  if (data.length >= 6) {
-    const header = Buffer.from(data.subarray(0, 6)).toString('ascii')
-    if (header === 'GIF87a' || header === 'GIF89a') {
-      return '.gif'
-    }
-  }
-  if (data.length >= 12) {
-    const riff = Buffer.from(data.subarray(0, 4)).toString('ascii')
-    const webp = Buffer.from(data.subarray(8, 12)).toString('ascii')
-    if (riff === 'RIFF' && webp === 'WEBP') {
-      return '.webp'
-    }
-  }
-  if (data.length >= 2 && data[0] === 0xff && data[1] === 0xd8) {
-    return '.jpg'
-  }
-  if (data.length >= 2 && data[0] === 0x42 && data[1] === 0x4d) {
-    return '.bmp'
-  }
-  return '.jpg'
-}
-
 export async function cacheArtworkBuffer(
   imageData: ArrayBuffer | Uint8Array | Buffer,
   mimeType?: string | null
@@ -9796,7 +9753,7 @@ export async function cacheArtworkBuffer(
 
   const extension = mimeType && mimeType.trim().length > 0
     ? getImageExtension(mimeType)
-    : detectImageExtensionFromBytes(bytes)
+    : getImageExtension(artworkMimeFromHeader(bytes) ?? 'image/jpeg')
 
   const hash = `${createHash('md5').update(bytes).digest('hex')}${extension}`
   const artworkPath = join(artworkDir, hash)

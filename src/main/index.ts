@@ -172,6 +172,7 @@ import {
   type HrtfProfileCommitResult,
 } from '../types/hrtfProfiles'
 import { extractReplayGainDb } from './utils/replayGain'
+import { selectEmbeddedCover } from './utils/embeddedCover'
 import {
   MINI_WINDOW_MAX_HEIGHT,
   MINI_WINDOW_MAX_WIDTH,
@@ -13929,8 +13930,8 @@ async function loadAudioMetadata(filePath: string): Promise<LoadedAudioMetadata 
     // Prefer cached artwork hashes so currentTrack does not retain large data URLs.
     let artworkHash = cachedDbTrack?.artwork_hash ?? undefined
     let artworkDataUrl: string | undefined
-    if (!artworkHash && common.picture && common.picture.length > 0) {
-      const pic = common.picture[0]
+    const pic = artworkHash ? undefined : await selectEmbeddedCover(mm_metadata)
+    if (pic) {
       const pictureData = Buffer.from(pic.data)
       artworkHash = (await library.cacheArtworkBuffer(pictureData, pic.format)) ?? undefined
       if (!artworkHash) {

@@ -7,6 +7,8 @@ import { updateFile } from 'music-metadata'
 import { pathToFileURL } from 'url'
 import { createRequire, syncBuiltinESMExports } from 'module'
 import { createHash } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import * as library from './library.ts'
 import { ProviderStateSync } from './providerStateSync.ts'
 import { PlexSources } from './plexSources.ts'
@@ -2130,6 +2132,37 @@ test('a FLAC extension alone does not suppress codec probing', async t => {
   const track = library.getTrackByPath(path)
   assert.equal(track?.title, 'Mislabeled WAV')
   assert.equal(track?.codec, 'pcm_s16le')
+})
+
+test('AAC duration and codec probing follow the streams found in each file', async t => {
+  const root = join(await setupEmptyLibrary(t), 'streams')
+  await mkdir(root)
+  const encode = async (name: string, ...args: string[]) => {
+    await promisify(execFile)(require('ffmpeg-static'), [
+      '-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo',
+      '-t', '0.15', ...args, join(root, name)
+    ])
+  }
+  await encode('single.opus', '-c:a', 'libopus')
+  await encode('single.m4a', '-c:a', 'alac')
+  await encode('two.m4a', '-map', '0:a', '-map', '0:a', '-c:a', 'alac')
+  await encode('raw.aac', '-c:a', 'aac')
+  await writeTaggedWavFixture(join(root, 'mislabeled.opus'), 'WAV', 'Artist')
+
+  for (const mode of ['incremental', 'force'] as const) {
+    const result = await library.scanFolder(root, undefined, { mode, diagnostics: true })
+    assert.equal(result.errors, 0)
+    assert.equal(result.diagnostics.metadataParsedFileCount, 5)
+    assert.equal(result.diagnostics.probeCount, 3)
+    const track = (name: string) => library.getTrackByPath(join(root, name))
+    assert.equal(track('single.opus')?.codec, 'opus')
+    assert.equal(track('single.m4a')?.codec, 'alac')
+    assert.equal(track('two.m4a')?.codec, 'alac')
+    assert.equal(track('mislabeled.opus')?.codec, 'pcm_s16le')
+    const raw = track('raw.aac')
+    assert.ok(raw && raw.duration >= 0.15 && raw.duration <= 0.2)
+    assert.equal(raw.codec, 'aac')
+  }
 })
 
 test('a fallback read shares one subprocess probe with codec detection', async t => {

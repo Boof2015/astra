@@ -108,6 +108,50 @@ The two versions produced identical per-track metadata on both drives, including
 
 All 95 remaining probes contributed information on this library. For 77 AAC files they supplied the profile (75 LC and two HE-AAC). For 12 Dolby Digital Plus files they identified six channels and Atmos where the tag reader reported two channels and no codec. Five WAVs gained the specific PCM encoding, and one Opus file needed fallback to identify the codec and channels.
 
+## Experiments after the FLAC probe change
+
+The baseline for these experiments was `10ca806`. We verified the two copies of the 1,850-track library by relative path and file size. The HDD force scans each followed a clean remount. The SSD force scans used a warm filesystem cache. Each scan used a temporary database and artwork cache on the internal SSD.
+
+### FLAC read order
+
+The installed tag reader checks for ID3v1 and APEv2 at the end of a FLAC, reads the native metadata at the front, then visits the end again. A trace of the 1,731 FLACs found 5,193 trailer reads and zero appended ID3v1 or APEv2 tags. An isolated copy of the reader parsed the front first, then checked the final 128 bytes once. A matching signature invoked the existing trailer parser, including its handling of stacked tags and Lyrics3 offsets.
+
+On a traced FLAC, the prototype reduced file reads from twelve to ten and trailer reads from three to one. Ten fixture variants returned identical parser results with default options, skipped covers, and skipped post-headers. Cases included ID3v1, APEv2, both together, a Lyrics3 trailer between APEv2 and ID3v1, leading ID3v2, embedded artwork, and short or malformed input.
+
+| Force scan at eight workers | Runs per reader | Current reader, median | Front first, median |
+|---|---:|---:|---:|
+| HDD after remount | 3 | 37.07 s | 37.44 s |
+| SSD, warm | 6 | 1.777 s | 1.753 s |
+
+The two readers ran in alternating order for the paired comparisons. Median HDD traffic was 786 MB with either reader. The 24 ms difference on the SSD was smaller than the run-to-run variation. These measurements support keeping the current reader.
+
+### Worker counts with the committed reader
+
+| File workers | Probe slots | HDD after remount | Warm SSD |
+|---:|---:|---:|---:|
+| 1 | 1 | 40.56 s | 2.66 s |
+| 2 | 2 | 38.48 s | 2.15 s |
+| 4 | 4 | **33.98 s** | 1.87 s |
+| 8 | 6 | 37.07 s | **1.77 s** |
+
+Each entry is the median of two force scans, with three runs for eight workers on HDD. The lower HDD limits ran in descending then ascending order. Four workers saved 3.09 s on this HDD compared with eight. All settings transferred approximately 786 MB. Eight workers saved 96 ms on the internal SSD compared with four. These results cover one external USB HDD and one warm internal SSD on the same Mac.
+
+### Repeated embedded artwork
+
+A separate warm SSD experiment shared the result of each exclusive artwork-cache write by destination for the duration of one scan. Failed writes remained eligible for retry. Each track still read and hashed its own embedded image. Compared with the same scanner instrumented to count writes, sharing eliminated 419 of 1,834 file-create attempts, leaving 1,415. Across six force scans per version in alternating order, the median fell from 1.787 s to 1.778 s, with overlapping timings. The artwork cache already contained the images from the initial import.
+
+All 52 scans in these experiments produced the same per-track metadata digest, with zero scan errors, 12 Atmos tracks and four IAMF tracks. Every force scan parsed all 1,850 files and made 95 probes. The unchanged scans parsed zero files.
+
+## Mixed-format metadata and probe checks
+
+A temporary 28-track library exercised all 14 indexed extensions. It included tagged fixtures from Astra Mobile, generated ratings and ReplayGain tags, and standalone and MP4-wrapped IAMF conformance files. Checks covered import, an unchanged scan, force scan, one actual tag edit, addition and removal, and reopening the database.
+
+The scanner passed all 260 fixture checks after correcting raw AAC duration, structured album-artist credits, ASF artist order where the display credit identifies each name, Vorbis track/disc aliases, and embedded cover selection. For existing library rows, a force scan rereads these fields.
+
+With those fixes in place, a force scan made 17 probes. Requiring matching single-audio-stream evidence from the tag reader eliminated five Opus probes and two ALAC probes. All six scan snapshots matched with and without the shortcut. Mixed-stream ALAC, mislabeled files, and incomplete stream information still follow the probe path. On the 1,850-track library, both versions made 95 probes per force scan and produced identical track metadata, including the 12 Atmos and four IAMF identifications.
+
+In four paired warm SSD force scans per version, the full set of changes took a median of 1,775 ms against 1,791 ms at `10ca806`. The run times overlapped. With the same 95 probes on that library, this comparison shows little change in scan time.
+
 ## Reproducing the synthetic benchmark
 
 ```sh
