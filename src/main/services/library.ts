@@ -13,7 +13,7 @@ import {
   resolveImportedPlaylistEntryPaths,
   stripPlaylistEntryOuterQuotes
 } from './playlistPathResolver'
-import { getMusicMetadataParseOptions } from '../utils/musicMetadata'
+import { getMusicMetadataParseOptions, resolveMetadataYear } from '../utils/musicMetadata'
 import { compareBaseLocaleText } from '../../shared/localeSort'
 import { collectIamfStreamStats } from '../../shared/iamf/obuWalker'
 import { mp4HasIamfTrack, readMp4DurationSeconds } from '../../shared/iamf/mp4'
@@ -8398,7 +8398,7 @@ async function extractMetadata(
       trackTotal: common.track?.of || null,
       discNumber: common.disk?.no || null,
       discTotal: common.disk?.of || null,
-      year: common.year || null,
+      year: resolveMetadataYear(common, metadata.native),
       genre: genreFields.genre,
       genreNamesJson: genreFields.genreNamesJson,
       artworkHash,
