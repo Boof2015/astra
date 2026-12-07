@@ -55,7 +55,7 @@ function createInfoTextChunk(id: string, value: string): Buffer {
   return createRiffChunk(id, Buffer.from(`${value}\0`, 'ascii'))
 }
 
-function createTaggedWavFixture(title: string, artist: string): Buffer {
+function createTaggedWavFixture(title: string, artist: string, info: Record<string, string> = {}): Buffer {
   const formatPayload = Buffer.alloc(16)
   formatPayload.writeUInt16LE(1, 0)
   formatPayload.writeUInt16LE(1, 2)
@@ -67,7 +67,8 @@ function createTaggedWavFixture(title: string, artist: string): Buffer {
   const infoPayload = Buffer.concat([
     Buffer.from('INFO', 'ascii'),
     createInfoTextChunk('INAM', title),
-    createInfoTextChunk('IART', artist)
+    createInfoTextChunk('IART', artist),
+    ...Object.entries(info).map(([id, value]) => createInfoTextChunk(id, value))
   ])
   const body = Buffer.concat([
     Buffer.from('WAVE', 'ascii'),
@@ -2165,12 +2166,35 @@ test('AAC duration and codec probing follow the streams found in each file', asy
   }
 })
 
+test('local scans index year-last dates and a force scan repairs a previously stored month', async t => {
+  const dir = await setupEmptyLibrary(t)
+  const root = join(dir, 'music')
+  await mkdir(root)
+  const dates = ['05-12-2018', '12-05-2018', '2018-05-12']
+  for (const date of dates) {
+    await writeFile(join(root, date + '.wav'), createTaggedWavFixture(date, 'Artist', { ICRD: date, IPRD: date }))
+  }
+  const titlesIn2018 = () => library.getTracksByYear(2018).map(track => track.title).sort()
+  const initial = await library.scanFolder(root)
+  assert.equal(initial.added, dates.length)
+  assert.deepEqual(titlesIn2018(), dates)
+
+  withDirectLibraryDb(dir, db => {
+    db.prepare('UPDATE tracks SET year = 5 WHERE title = ?').run(dates[0])
+  })
+  assert.equal(library.getTracksByYear(5)[0]?.title, dates[0])
+  const forced = await library.scanFolder(root, undefined, { mode: 'force' })
+  assert.equal(forced.updated, dates.length)
+  assert.deepEqual(titlesIn2018(), dates)
+  assert.equal(library.getTracksByYear(5).length, 0)
+})
+
 test('a fallback read shares one subprocess probe with codec detection', async t => {
   const dir = await setupEmptyLibrary(t)
   const root = join(dir, 'music')
   const path = join(root, 'fallback.m4a')
   await mkdir(root)
-  await writeTaggedWavFixture(path, 'Fallback title', 'Fallback artist')
+  await writeFile(path, createTaggedWavFixture('Fallback title', 'Fallback artist', { ICRD: '12/31/2018' }))
   // Make the primary tag reader fail; the external probe can still open the file.
   const fs = require('node:fs/promises')
   const originalOpen = fs.open
@@ -2190,6 +2214,7 @@ test('a fallback read shares one subprocess probe with codec detection', async t
     const track = library.getTrackByPath(path)
     assert.equal(track?.title, 'Fallback title')
     assert.equal(track?.artist, 'Fallback artist')
+    assert.equal(track?.year, 2018)
     assert.equal(track?.codec, 'pcm_s16le')
   } finally {
     fs.open = originalOpen

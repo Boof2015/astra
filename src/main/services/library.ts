@@ -9104,7 +9104,7 @@ async function readAudioFileWithFallback(
         // An audio file need not contain a picture; folder artwork remains available.
       }
     }
-    return normalizeLocalAudioTags(metadata)
+    return metadata
   }
 }
 

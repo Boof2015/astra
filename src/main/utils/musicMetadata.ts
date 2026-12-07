@@ -52,8 +52,70 @@ function fillPosition(position: IAudioMetadata['common']['track'], value: unknow
   if (Number.isSafeInteger(of) && of > 0) position.of ??= of
 }
 
+// These fields can contain a full date even when the reader maps them to a
+// number (TYER, for example). Keep the reader's tag-family precedence.
+const NATIVE_YEAR_FIELDS: [string, string[]][] = [
+  ['APEv2', ['YEAR']], ['vorbis', ['YEAR']],
+  ['ID3v2.4', ['TYER', 'TXXX:DATE', 'TXXX:YEAR']], ['ID3v2.3', ['TYER', 'TXXX:DATE', 'TXXX:YEAR']],
+  ['ID3v2.2', ['TYE']], ['exif', ['YEAR']], ['asf', ['WM/YEAR', 'DATE', 'YEAR']],
+  ['iTunes', ['----:COM.APPLE.ITUNES:YEAR']], ['CAF', ['YEAR']], ['ID3v1', ['YEAR']], ['ffprobe', ['YEAR']]
+]
+
+function validMonthDay(year: number, month: number, day: number): boolean {
+  return month >= 1 && month <= 12 && day >= 1 && day <= new Date(Date.UTC(year, month, 0)).getUTCDate()
+}
+
+function yearFromTag(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isInteger(value) && value >= 1000 && value <= 9999 ? value : undefined
+  if (typeof value !== 'string') return
+  // Read the date as written. Applying a timestamp's offset can change the year.
+  const date = value.trim()
+    .replace(/[T ](?:[01]\d|2[0-3])(?::[0-5]\d(?::[0-5]\d(?:[.,]\d+)?)?)?(?:Z|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)?$/i, '')
+    .replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3')
+  const yearFirst = /^(\d{4})(?:([-/.])(\d{1,2})(?:\2(\d{1,2}))?)?$/.exec(date)
+  if (yearFirst) {
+    const year = Number(yearFirst[1])
+    if (!year) return
+    const month = Number(yearFirst[3] ?? 0)
+    const day = Number(yearFirst[4] ?? 0)
+    // Taggers also use 00 for an unknown trailing month or day.
+    if (month === 0) return day === 0 ? year : undefined
+    return validMonthDay(year, month, day || 1) ? year : undefined
+  }
+  const yearLast = /^(\d{1,2})([-/.])(\d{1,2})\2(\d{4})$/.exec(date)
+  if (!yearLast) return
+  const year = Number(yearLast[4])
+  const firstPart = Number(yearLast[1])
+  const secondPart = Number(yearLast[3])
+  if (year && (validMonthDay(year, firstPart, secondPart) || validMonthDay(year, secondPart, firstPart))) return year
+}
+
+function resolveLocalYear({ common, native }: IAudioMetadata): number | undefined {
+  const dateYear = yearFromTag(common.date)
+  if (dateYear !== undefined) return dateYear
+
+  // music-metadata derives common.year from the first four characters of a
+  // date, and uses parseInt for year fields. Only trust an independent number.
+  let numericYear = common.year
+  if (typeof common.date === 'string' && numericYear === Number.parseInt(common.date.slice(0, 4), 10)) numericYear = undefined
+  for (const [family, fields] of NATIVE_YEAR_FIELDS) {
+    const tags = native[family]
+    if (!tags) continue
+    for (const field of fields) {
+      for (let i = tags.length - 1; i >= 0; i--) {
+        if (tags[i].id.toUpperCase() !== field) continue
+        const year = yearFromTag(tags[i].value)
+        if (year !== undefined) return year
+        numericYear = undefined
+      }
+    }
+  }
+  return yearFromTag(numericYear) ?? yearFromTag(common.releasedate)
+}
+
 export function normalizeLocalAudioTags(metadata: IAudioMetadata): IAudioMetadata {
   const { common, native } = metadata
+  common.year = resolveLocalYear(metadata)
   // Keep explicit plural credits separate from the singular display string.
   // Choose one tag family, so a secondary legacy tag cannot append duplicates.
   for (const family of ALBUM_ARTIST_TAG_FAMILIES) {
@@ -115,7 +177,7 @@ export function musicMetadataFromFfprobe(probe: FfprobeAudioMetadata): IAudioMet
     const [no, of] = (value ?? '').split('/')
     return { no: number(no), of: number(of) }
   }
-  return {
+  return normalizeLocalAudioTags({
     format: {
       trackInfo: [], tagTypes: [],
       codec: probe.codec ?? undefined, codecProfile: probe.codecProfile ?? undefined,
@@ -127,7 +189,7 @@ export function musicMetadataFromFfprobe(probe: FfprobeAudioMetadata): IAudioMet
       title: tags.title, artist: tags.artist, album: tags.album,
       albumartist: tags.album_artist ?? tags.albumartist,
       genre: tags.genre ? [tags.genre] : undefined,
-      date: tags.date, year: number((tags.date ?? tags.year)?.slice(0, 4)) ?? undefined,
+      date: tags.date, releasedate: tags.releasedate,
       track: position(tags.track), disk: position(tags.disc), movementIndex: position(undefined),
       bpm: number(tags.bpm ?? tags.tbpm) ?? undefined,
       key: tags.initialkey ?? tags.key
@@ -136,5 +198,5 @@ export function musicMetadataFromFfprobe(probe: FfprobeAudioMetadata): IAudioMet
     native: { ffprobe: Object.entries(tags).map(([id, value]) => ({ id, value })) },
     nativeTyped: {},
     quality: { warnings: [{ message: 'Metadata recovered with ffprobe after the primary parser failed.' }] }
-  }
+  })
 }
