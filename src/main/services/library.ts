@@ -17,6 +17,7 @@ import { getMusicMetadataParseOptions } from '../utils/musicMetadata'
 import { compareBaseLocaleText } from '../../shared/localeSort'
 import { collectIamfStreamStats } from '../../shared/iamf/obuWalker'
 import { mp4HasIamfTrack, readMp4DurationSeconds } from '../../shared/iamf/mp4'
+import { mp4HasAtmosJocTrack } from '../../shared/audio/mp4Atmos'
 import {
   buildAlbumIdentityKeyByTrackId,
   buildAlbumIdentityKeyFromTrack as buildFallbackAlbumIdentityKeyFromTrack,
@@ -8129,11 +8130,20 @@ async function resolveCodecMetadata(
     }
   }
 
+  let isAtmosJoc = isAtmosJocStream(codec, codecProfile, hints)
+  const ext = extname(filePath).toLowerCase()
+  if (!isAtmosJoc && (ext === '.m4a' || ext === '.mp4' || ext === '.m4b' || ext === '.m4p')) {
+    const moov = await readMp4MoovBox(filePath)
+    if (moov && mp4HasAtmosJocTrack(moov)) {
+      isAtmosJoc = true
+    }
+  }
+
   return {
     channels,
     codec,
     codecProfile,
-    isAtmosJoc: isAtmosJocStream(codec, codecProfile, hints)
+    isAtmosJoc
   }
 }
 

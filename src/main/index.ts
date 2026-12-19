@@ -20,6 +20,7 @@ import type {
 } from '../types/listeningStats'
 import { collectIamfStreamStats } from '../shared/iamf/obuWalker'
 import { mp4HasIamfTrack, readMp4DurationSeconds } from '../shared/iamf/mp4'
+import { mp4HasAtmosJocTrack } from '../shared/audio/mp4Atmos'
 import {
   deepScanFlacIntegrityTrack,
   isFlacTarget,
@@ -12974,6 +12975,16 @@ async function loadAudioMetadata(filePath: string): Promise<LoadedAudioMetadata 
         ffprobeMetadata.isAtmosJoc ||
         isAtmosJocStream(metadata.codec, metadata.codecProfile, ffprobeMetadata.hints)
       )
+    }
+  }
+
+  if (!metadata.isAtmosJoc) {
+    const ext = extname(filePath).toLowerCase()
+    if (ext === '.m4a' || ext === '.mp4' || ext === '.m4b' || ext === '.m4p') {
+      const moov = await library.readMp4MoovBox(filePath)
+      if (moov && mp4HasAtmosJocTrack(moov)) {
+        metadata.isAtmosJoc = true
+      }
     }
   }
 
