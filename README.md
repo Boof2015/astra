@@ -112,9 +112,13 @@ Opt-in experimental features that may get changed or removed based on feedback:
 
 Prebuilt binaries for Windows, macOS, and Linux are available on the [Releases](https://github.com/Boof2015/astra/releases) page.
 
-Officially available on the [AUR](https://aur.archlinux.org/packages/astra-music-bin) (`astra-music-bin`).
+### Package managers
 
-Windows users can also `winget install Boof2015.Astra`
+| Platform | Package manager | Installation |
+| -------- | --------------- | ------------ |
+| Windows | [WinGet](https://github.com/microsoft/winget-pkgs/tree/master/manifests/b/Boof2015/Astra) | `winget install Boof2015.Astra` |
+| macOS | [Homebrew](https://github.com/Boof2015/homebrew-tap) | `brew install --cask boof2015/tap/astra-music` |
+| Arch Linux | [AUR](https://aur.archlinux.org/packages/astra-music-bin) | `yay -S astra-music-bin` or `paru -S astra-music-bin` |
 
 ### Community maintained packages
 
