@@ -84,6 +84,15 @@ async function checkMenu(scale) {
   near(menu.width, Math.min(304 * factor, viewport.width - 20 * factor), 'menu width')
   assert.equal(await query(`(() => { const el = document.querySelector('.sidebar-playlist-popout-list'); el.scrollTop = 100; return el.scrollTop > 0; })()`), true)
 }
+async function checkSpectrum(active) {
+  await settle()
+  assert.deepEqual(await query('fixture.spectrumSubscriptions()'), active ? [1, 1] : [0, 0])
+  assert.equal(await query(`(() => {
+    const c = document.querySelector('.fullscreen-ambient-canvas')
+    const pixels = c.getContext('2d').getImageData(0, Math.floor(c.height / 2), c.width, 1).data
+    return pixels.some((value, i) => i % 4 === 3 && value > 0)
+  })()`), active, 'fullscreen spectrum draws only while active')
+}
 async function testRenderer() {
   await settle()
   assert.equal(await query('devicePixelRatio'), Number(requestedDpr))
@@ -107,6 +116,32 @@ async function testRenderer() {
   }
   console.log('PASS More Playlists anchoring, live scale changes, edge clamping, and scrolling')
   await query("fixture.useFixtureStore.setState({ mode: 'spectrum' })")
+  await checkSpectrum(true)
+  await query("fixture.usePlayerStore.setState({ playbackState: 'paused' })")
+  await checkSpectrum(false)
+  await query("fixture.usePlayerStore.setState({ playbackState: 'playing' })")
+  await checkSpectrum(true)
+  await query("Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' }); document.dispatchEvent(new Event('visibilitychange'))")
+  await checkSpectrum(false)
+  await query("delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange'))")
+  await checkSpectrum(true)
+  await query("fixture.useVisualizerSettingsStore.setState({ isRunning: false })")
+  await checkSpectrum(false)
+  await query("fixture.useVisualizerSettingsStore.setState({ isRunning: true })")
+  await query("fixture.useAudioSettingsStore.setState({ disableStandardAnalysisGraphDev: true })")
+  await checkSpectrum(false)
+  await query("fixture.useAudioSettingsStore.setState({ disableStandardAnalysisGraphDev: false })")
+  for (const mode of ['exclusive', 'bitperfect', 'standard']) {
+    await query(`fixture.useAudioSettingsStore.setState({ playbackOutputMode: '${mode}' })`)
+    await checkSpectrum(true)
+    await query('fixture.changeTrack()')
+    await checkSpectrum(true)
+  }
+  await query("fixture.useFixtureStore.setState({ mode: 'eq' })")
+  await settle()
+  assert.deepEqual(await query('fixture.spectrumSubscriptions()'), [0, 0])
+  await query("fixture.useFixtureStore.setState({ mode: 'spectrum' })")
+  await checkSpectrum(true)
   for (const scale of [80, 100, 125]) {
     await query(`fixture.useUIStore.setState({ uiScalePercent: ${scale} })`)
     for (const [width, height] of [[1200, 900], [950, 650]]) {
@@ -124,6 +159,11 @@ async function testRenderer() {
   }
   assert.deepEqual(await query('rendererErrors'), [])
   console.log(`PASS fullscreen spectrum coverage, live resizing, and backing resolution at DPR ${requestedDpr}`)
+  await win.loadFile(join(output, 'index.html'), { query: { missingAmbient: '1' } })
+  await query("fixture.useFixtureStore.setState({ mode: 'spectrum' })")
+  await checkSpectrum(false)
+  assert.deepEqual(await query('rendererErrors'), [])
+  console.log('PASS fullscreen stays transparent without the native ambient module')
 }
 async function testPopouts(installFixedWindowZoom) {
   // Include native menu accelerators: hiding the menu bar does not disable these.
@@ -170,7 +210,7 @@ app.whenReady().then(async () => {
     bundle: true, platform: 'browser', outfile: join(output, 'renderer.js'),
     define: { 'process.env.NODE_ENV': '"development"' },
     plugins: [{ name: 'scaling-fixtures', setup(builder) {
-      builder.onResolve({ filter: /\/(?:stores\/(?:ui|library|playlist|graph|listeningStats|visualizerSettings)Store|audio\/eqAnalyzerFrameSource)$/ }, args => ({ path: args.path, namespace: 'fixture' }))
+      builder.onResolve({ filter: /\/(?:stores\/(?:ui|library|playlist|graph|listeningStats|visualizerSettings|player|audioSettings)Store|audio\/(?:AudioEngine|eqAnalyzerFrameSource))$/ }, args => ({ path: args.path, namespace: 'fixture' }))
       builder.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: `export * from ${JSON.stringify(join(__dirname, 'ui-scaling.fixture.jsx'))}`, resolveDir: root }))
       builder.onResolve({ filter: /\/CreatePlaylistModal$/ }, () => ({ path: 'modal', namespace: 'unused-modal' }))
       builder.onLoad({ filter: /.*/, namespace: 'unused-modal' }, () => ({ contents: 'export default () => null' }))
@@ -180,7 +220,11 @@ app.whenReady().then(async () => {
   writeFileSync(join(output, 'globals.css'), readFileSync(join(root, 'src/renderer/styles/globals.css')))
   writeFileSync(join(output, 'index.html'), '<!doctype html><html><head><link rel="stylesheet" href="globals.css"></head><body><div id="root"></div><script src="renderer.js"></script></body></html>')
   writeFileSync(join(output, 'popout.html'), '<!doctype html><div style="width:100px;height:100px">Popout</div><script>window.zoomKeys=[];addEventListener("keydown",e=>{if((e.metaKey||e.ctrlKey)&&["+","=","-","0"].includes(e.key))zoomKeys.push(e.key)})</script>')
-  win = new BrowserWindow({ show: false, width: 1200, height: 900, webPreferences: { backgroundThrottling: false, offscreen: true } })
+  const preload = join(output, 'spectrum-preload.cjs')
+  writeFileSync(preload, `const { ambientSpectrum } = require(${JSON.stringify(join(root, 'native/build/Release/visualizer_dsp.node'))})
+    require('electron').contextBridge.exposeInMainWorld('visualizerAPI',
+      new URLSearchParams(location.search).has('missingAmbient') ? {} : { ambientSpectrum })`)
+  win = new BrowserWindow({ show: false, width: 1200, height: 900, webPreferences: { backgroundThrottling: false, offscreen: true, sandbox: false, preload } })
   await win.loadFile(join(output, 'index.html'))
   win.webContents.enableDeviceEmulation({ screenPosition: 'desktop', screenSize: { width: 0, height: 0 },
     viewPosition: { x: 0, y: 0 }, viewSize: { width: 0, height: 0 }, deviceScaleFactor: Number(requestedDpr), scale: 1 })

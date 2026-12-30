@@ -1,4 +1,5 @@
 import type { RemotePlaylistsAPI } from '../types/remotePlaylists'
+import type { AmbientSpectrumModule } from '../types/audioAnalysis'
 import type { StratumAPI, StratumStatus } from '../types/stratum'
 import type { PlexAPI } from '../types/plex'
 import type { RemoteAudioCacheStatus } from '../types/remoteAudioCache'
@@ -654,6 +655,7 @@ export interface VectorscopeResult {
 }
 
 export interface VisualizerDSP {
+  ambientSpectrum?: AmbientSpectrumModule
   oscilloscope: {
     setSampleRate(sampleRate: number): void
     setPitchLock(enabled: boolean): void

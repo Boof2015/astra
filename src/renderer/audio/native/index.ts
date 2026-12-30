@@ -152,6 +152,9 @@ export const oscilloscope = {
   }
 }
 
+// An older addon can still power the regular scopes without this module.
+export const ambientSpectrum = nativeModule?.ambientSpectrum ?? null
+
 export const spectrum: SpectrumNativeAnalyzer = {
   isAvailable: (): boolean => {
     return Boolean(nativeModule?.spectrum)

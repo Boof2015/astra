@@ -96,7 +96,6 @@ private:
     uint64_t barHeatRevision_ = 0;
 
     void applyWindow(const float* input, float* output, size_t length);
-    void pushHistory(std::vector<float>& history, const float* input, size_t length);
     void pushZeroHistory(std::vector<float>& history, size_t length);
     void updateMagnitudesForHistory(
         const std::vector<float>& history,
@@ -116,6 +115,35 @@ private:
     float normalizeBarDb(float db) const;
     float normalizeHeatDb(float db) const;
     static double currentTimeMs();
+};
+
+// Fullscreen has its own history and display response. The docked spectrum can
+// change FFT size, enable Side, or reset without touching this analyser.
+class AmbientSpectrum {
+public:
+    AmbientSpectrum();
+    void pushSamples(const float* input, size_t length, float sampleRate);
+    void getFrame(float* heights, size_t width);
+    void reset();
+
+private:
+    static constexpr size_t fftSize = 4096;
+    struct Column {
+        size_t low;
+        size_t firstBin;
+        size_t endBin;
+        float fraction;
+        float tilt;
+    };
+    DSP::FFT fft_{fftSize};
+    std::vector<float> history_, window_, windowedInput_, magnitudes_, linear_, decibels_;
+    std::vector<Column> columns_;
+    float sampleRate_ = 0;
+    float minDb_ = 0;
+    float dbRange_ = 0;
+    bool primed_ = false;
+
+    void rebuildColumns(size_t width);
 };
 
 } // namespace Visualizer

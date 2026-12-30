@@ -1,4 +1,5 @@
 import { audioEngine } from '../AudioEngine'
+import { createMonoChunkMerger } from '../visualizerSampleQueue'
 import {
   oscilloscope as defaultNativeOscilloscope,
   OSCILLOSCOPE_BUFFER_SIZE,
@@ -91,7 +92,7 @@ export class Oscilloscope {
   private underfillGradient: CanvasGradient | null = null
   private underfillGradientHeight = 0
   private renderBuffer = new Float32Array(0)
-  private pushScratch = new Float32Array(0)
+  private readonly concatMonoChunks = createMonoChunkMerger()
   private static readonly WARMUP_SAMPLES = 4096
 
   constructor(canvas: HTMLCanvasElement, options: OscilloscopeOptions = {}) {
@@ -230,31 +231,6 @@ export class Oscilloscope {
     this.underfillGradient = gradient
     this.underfillGradientHeight = height
     return gradient
-  }
-
-  private concatMonoChunks(chunks: Float32Array[]): Float32Array {
-    if (chunks.length === 1) return chunks[0]
-
-    let totalLength = 0
-    for (const chunk of chunks) {
-      totalLength += chunk.length
-    }
-
-    if (this.pushScratch.length < totalLength) {
-      this.pushScratch = new Float32Array(totalLength)
-    }
-
-    const out = this.pushScratch.length === totalLength
-      ? this.pushScratch
-      : this.pushScratch.subarray(0, totalLength)
-
-    let offset = 0
-    for (const chunk of chunks) {
-      out.set(chunk, offset)
-      offset += chunk.length
-    }
-
-    return out
   }
 
   private drawFrame = (): void => {

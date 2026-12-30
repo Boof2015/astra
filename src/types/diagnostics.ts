@@ -46,6 +46,7 @@ export interface MemoryDiagnosticsAudioSnapshot {
   activeMiniVisualizerModes: Array<'spectrum' | 'oscilloscope'>
   pendingOscilloscopeChunks: number
   pendingSpectrumChunks: number
+  pendingFullscreenSpectrumChunks: number
   pendingSpectrogramChunks: number
   pendingVectorscopeChunks: number
   pendingVUMeterChunks: number

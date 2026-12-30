@@ -1,4 +1,5 @@
 // Type definitions for visualizer_dsp native addon
+import type { AmbientSpectrumModule } from '../../../types/audioAnalysis'
 
 export interface OscilloscopeResult {
   triggerIndex: number; // float for sub-sample precision (position in circular buffer)
@@ -187,6 +188,7 @@ export interface VUMeterModule {
 }
 
 export interface VisualizerDSP {
+  ambientSpectrum?: AmbientSpectrumModule;
   oscilloscope: OscilloscopeModule;
   spectrum: SpectrumModule;
   // Modules added by the Prism scope port. Optional so an older native build

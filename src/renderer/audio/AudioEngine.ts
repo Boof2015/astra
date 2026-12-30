@@ -273,6 +273,7 @@ interface GainState {
 
 export interface VisualizerConsumerDemand {
   spectrum?: boolean
+  fullscreenSpectrum?: boolean
   // Stereo side-line feed for the spectrum scope; only enqueued when a consumer
   // actually renders it (side-line enabled), so the queue stays empty otherwise.
   spectrumStereo?: boolean
@@ -552,7 +553,7 @@ interface CalibrationToneSignal {
  * Audio Graph:
  * Playback: Source -> logical speaker matrix -> Normalization/EQ/Volume -> hardware output mapper -> Destination
  * Analysis tap: Source -> AnalysisNormalizationGain -> AnalysisDelay -> AudioWorklet -> Silent sink (for pull)
- * EQ visual tap: Post-EQ -> EQAnalysisDelay -> EQAnalyser -> Silent sink (for delayed EQ/fullscreen visuals)
+ * EQ visual tap: Post-EQ -> EQAnalysisDelay -> EQAnalyser -> Silent sink (for the EQ overlay)
  */
 export class AudioEngine {
   private context: AudioContext | null = null
@@ -599,6 +600,7 @@ export class AudioEngine {
   // Queue for accumulating oscilloscope samples (prevents sample loss)
   private readonly pendingOscilloscopeSamples = createMonoSampleQueue()
   private readonly pendingSpectrumSamples = createMonoSampleQueue()
+  private readonly pendingFullscreenSpectrumSamples = createMonoSampleQueue()
   // Stereo spectrum chunks for the ported mid/side spectrum mode (references the same
   // left/right buffers; no extra allocation, only queued when spectrum is demanded).
   private readonly pendingSpectrumStereoSamples = createStereoSampleQueue()
@@ -1035,6 +1037,7 @@ export class AudioEngine {
     // Clear pending samples from previous track to prevent buffer pollution
     this.pendingOscilloscopeSamples.clear()
     this.pendingSpectrumSamples.clear()
+    this.pendingFullscreenSpectrumSamples.clear()
     this.pendingSpectrumStereoSamples.clear()
     this.pendingSpectrogramSamples.clear()
     this.pendingVectorscopeSamples.clear()
@@ -1051,6 +1054,7 @@ export class AudioEngine {
   setVisualizerConsumerDemand(consumerId: string, demand: VisualizerConsumerDemand): void {
     const nextDemand: VisualizerConsumerDemand = {
       spectrum: Boolean(demand.spectrum),
+      fullscreenSpectrum: Boolean(demand.fullscreenSpectrum),
       spectrumStereo: Boolean(demand.spectrumStereo),
       oscilloscope: Boolean(demand.oscilloscope),
       vectorscope: Boolean(demand.vectorscope),
@@ -1139,6 +1143,7 @@ export class AudioEngine {
       ),
       spectrum: (
         this.hasVisualizerDemand('spectrum')
+        || this.hasVisualizerDemand('fullscreenSpectrum')
         || this.hasVisualizerDemand('spectrumStereo')
         || this.hasVisualizerDemand('spectrogram')
         || this.hasMiniVisualizerDemand('spectrum')
@@ -1218,6 +1223,9 @@ export class AudioEngine {
     if (!this.hasVisualizerDemand('spectrum')) {
       this.pendingSpectrumSamples.clear()
     }
+    if (!this.hasVisualizerDemand('fullscreenSpectrum')) {
+      this.pendingFullscreenSpectrumSamples.clear()
+    }
     if (!this.hasVisualizerDemand('spectrumStereo')) {
       this.pendingSpectrumStereoSamples.clear()
     }
@@ -1277,6 +1285,7 @@ export class AudioEngine {
 
     const oscilloscopeDemand = this.hasVisualizerDemand('oscilloscope')
     const spectrumDemand = this.hasVisualizerDemand('spectrum')
+    const fullscreenSpectrumDemand = this.hasVisualizerDemand('fullscreenSpectrum')
     const spectrumStereoDemand = this.hasVisualizerDemand('spectrumStereo')
     const spectrogramDemand = this.hasVisualizerDemand('spectrogram')
     const vectorscopeDemand = this.hasVisualizerDemand('vectorscope')
@@ -1286,7 +1295,7 @@ export class AudioEngine {
     const miniSpectrumDemand = this.hasMiniVisualizerDemand('spectrum')
     const miniOscilloscopeDemand = this.hasMiniVisualizerDemand('oscilloscope')
 
-    const shouldComputeMono = spectrumDemand || spectrogramDemand || miniSpectrumDemand
+    const shouldComputeMono = spectrumDemand || fullscreenSpectrumDemand || spectrogramDemand || miniSpectrumDemand
     let mono: Float32Array | null = null
     if (shouldComputeMono) {
       mono = normalizedLeft
@@ -1304,6 +1313,7 @@ export class AudioEngine {
     const maxFrames = this.visualizerFrameBudget()
     if (oscilloscopeDemand) this.pendingOscilloscopeSamples.push(normalizedLeft, maxFrames)
     if (spectrumDemand && mono) this.pendingSpectrumSamples.push(mono, maxFrames)
+    if (fullscreenSpectrumDemand && mono) this.pendingFullscreenSpectrumSamples.push(mono, maxFrames)
     if (spectrumStereoDemand) this.pendingSpectrumStereoSamples.push({ left: normalizedLeft, right: normalizedRight }, maxFrames)
     if (spectrogramDemand && mono) this.pendingSpectrogramSamples.push(mono, maxFrames)
     if (miniSpectrumDemand || miniOscilloscopeDemand) {
@@ -2921,6 +2931,7 @@ export class AudioEngine {
     } else {
       this.pendingOscilloscopeSamples.clear()
       this.pendingSpectrumSamples.clear()
+      this.pendingFullscreenSpectrumSamples.clear()
       this.pendingSpectrumStereoSamples.clear()
       this.pendingSpectrogramSamples.clear()
       this.pendingVectorscopeSamples.clear()
@@ -6490,6 +6501,7 @@ export class AudioEngine {
     activeMiniVisualizerModes: Array<'spectrum' | 'oscilloscope'>
     pendingOscilloscopeChunks: number
     pendingSpectrumChunks: number
+    pendingFullscreenSpectrumChunks: number
     pendingSpectrogramChunks: number
     pendingVectorscopeChunks: number
     pendingVUMeterChunks: number
@@ -6514,6 +6526,7 @@ export class AudioEngine {
     const pendingVisualizerChunksTotal =
       this.pendingOscilloscopeSamples.length +
       this.pendingSpectrumSamples.length +
+      this.pendingFullscreenSpectrumSamples.length +
       this.pendingSpectrogramSamples.length +
       this.pendingVectorscopeSamples.length +
       this.pendingVUMeterSamples.length +
@@ -6551,6 +6564,7 @@ export class AudioEngine {
       activeMiniVisualizerModes,
       pendingOscilloscopeChunks: this.pendingOscilloscopeSamples.length,
       pendingSpectrumChunks: this.pendingSpectrumSamples.length,
+      pendingFullscreenSpectrumChunks: this.pendingFullscreenSpectrumSamples.length,
       pendingSpectrogramChunks: this.pendingSpectrogramSamples.length,
       pendingVectorscopeChunks: this.pendingVectorscopeSamples.length,
       pendingVUMeterChunks: this.pendingVUMeterSamples.length,
@@ -8173,6 +8187,10 @@ export class AudioEngine {
   // Flush all pending mono chunks for spectrum processing.
   flushPendingSpectrumSamples(): Float32Array[] {
     return this.pendingSpectrumSamples.drain()
+  }
+
+  flushPendingFullscreenSpectrumSamples(): Float32Array[] {
+    return this.pendingFullscreenSpectrumSamples.drain()
   }
 
   // Flush all pending stereo chunks for mid/side spectrum processing.
@@ -10122,6 +10140,7 @@ export class AudioEngine {
     this.latestMonoChannel = new Float32Array(0)
     this.pendingOscilloscopeSamples.clear()
     this.pendingSpectrumSamples.clear()
+    this.pendingFullscreenSpectrumSamples.clear()
     this.pendingSpectrumStereoSamples.clear()
     this.pendingSpectrogramSamples.clear()
     this.pendingVectorscopeSamples.clear()

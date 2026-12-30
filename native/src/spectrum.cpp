@@ -109,18 +109,19 @@ void Spectrum::applyWindow(const float* input, float* output, size_t length) {
     }
 }
 
-void Spectrum::pushHistory(std::vector<float>& history, const float* input, size_t length) {
-    if (length == 0 || fftSize_ == 0) {
+static void pushHistory(std::vector<float>& history, const float* input, size_t length) {
+    const size_t size = history.size();
+    if (length == 0 || size == 0) {
         return;
     }
 
-    // Keep only the most recent fftSize_ samples.
-    if (length >= fftSize_) {
-        std::memcpy(history.data(), input + (length - fftSize_), fftSize_ * sizeof(float));
+    // Keep only the most recent FFT window.
+    if (length >= size) {
+        std::memcpy(history.data(), input + (length - size), size * sizeof(float));
         return;
     }
 
-    const size_t keep = fftSize_ - length;
+    const size_t keep = size - length;
     std::move(history.begin() + length, history.end(), history.begin());
     std::memcpy(history.data() + keep, input, length * sizeof(float));
 }
@@ -508,6 +509,89 @@ void Spectrum::reset() {
     magnitudeRevision_ = 0;
     barHeatRevision_ = 0;
     resetBarState();
+}
+
+AmbientSpectrum::AmbientSpectrum()
+    : history_(fftSize), window_(fftSize), windowedInput_(fftSize),
+      magnitudes_(fftSize / 2), linear_(fftSize / 2), decibels_(fftSize / 2) {
+    // Match the old Web Audio Blackman window and its 1/N amplitude scale.
+    // DSP::FFT already multiplies magnitudes by 2/N.
+    for (size_t i = 0; i < fftSize; ++i) {
+        const double phase = 2.0 * M_PI * i / fftSize;
+        window_[i] = static_cast<float>(0.5 * (0.42 - 0.5 * std::cos(phase) + 0.08 * std::cos(2.0 * phase)));
+    }
+}
+
+void AmbientSpectrum::reset() {
+    std::fill(history_.begin(), history_.end(), 0.0f);
+    std::fill(linear_.begin(), linear_.end(), 0.0f);
+    primed_ = false;
+}
+
+void AmbientSpectrum::pushSamples(const float* input, size_t length, float sampleRate) {
+    if (sampleRate != sampleRate_) {
+        reset();
+        sampleRate_ = sampleRate;
+        columns_.clear();
+    }
+    if (!length) return;
+    pushHistory(history_, input, length);
+    for (size_t i = 0; i < fftSize; ++i) {
+        windowedInput_[i] = history_[i] * window_[i];
+    }
+    fft_.forward(windowedInput_.data(), magnitudes_.data());
+    for (size_t i = 0; i < magnitudes_.size(); ++i) {
+        // AnalyserNode smoothed amplitudes first, then fullscreen smoothed dB.
+        const float magnitude = std::isfinite(magnitudes_[i]) ? magnitudes_[i] : 0.0f;
+        linear_[i] = 0.7f * linear_[i] + 0.3f * magnitude;
+        const float db = 20.0f * std::log10(std::max(linear_[i], 1e-8f));
+        decibels_[i] = primed_ ? 0.92f * decibels_[i] + 0.08f * db : db;
+    }
+    // Initial silence must not prime smoothing at the numerical floor. That
+    // would hide the first few audible frames after starting or seeking.
+    primed_ = primed_ || std::any_of(linear_.begin(), linear_.end(), [](float value) { return value > 0; });
+}
+
+void AmbientSpectrum::rebuildColumns(size_t width) {
+    const double maximum = std::min(20000.0, sampleRate_ * 0.5);
+    const auto tilt = [](double hz) { return static_cast<float>(2.4 * std::log2(hz / 1000.0)); };
+    minDb_ = -100.0f + tilt(20.0);
+    dbRange_ = -30.0f + tilt(maximum) - minDb_;
+    columns_.resize(width);
+    const double ratio = std::log(maximum / 20.0) / width;
+    const auto edge = [&](double x) {
+        return std::min(decibels_.size(), static_cast<size_t>(std::ceil(20.0 * std::exp(x * ratio) * fftSize / sampleRate_)));
+    };
+    for (size_t x = 0; x < width; ++x) {
+        const double hz = 20.0 * std::exp(x * ratio);
+        const double bin = std::min(hz * fftSize / sampleRate_, static_cast<double>(decibels_.size() - 1));
+        const size_t low = std::min(static_cast<size_t>(bin), decibels_.size() - 2);
+        const size_t first = edge(x == 0 ? 0.0 : x - 0.5);
+        const size_t end = edge(x == width - 1 ? width : x + 0.5);
+        columns_[x] = {low, first, end, static_cast<float>(bin - low), tilt(hz)};
+    }
+}
+
+void AmbientSpectrum::getFrame(float* heights, size_t width) {
+    if (!primed_) {
+        std::fill_n(heights, width, 0.0f);
+        return;
+    }
+    if (columns_.size() != width) rebuildColumns(width);
+    for (size_t x = 0; x < width; ++x) {
+        const auto& column = columns_[x];
+        const float low = decibels_[column.low];
+        float db = low + (decibels_[column.low + 1] - low) * column.fraction;
+        // Where a column spans several bins, a single interpolated sample can
+        // skip a narrow treble peak entirely.
+        if (column.endBin > column.firstBin + 1) {
+            for (size_t bin = column.firstBin; bin < column.endBin; ++bin) {
+                db = std::max(db, decibels_[bin]);
+            }
+        }
+        const float level = (db + column.tilt - minDb_) / dbRange_;
+        heights[x] = std::pow(std::clamp(level, 0.0f, 1.0f), 0.86f);
+    }
 }
 
 } // namespace Visualizer

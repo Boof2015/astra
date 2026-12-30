@@ -6,10 +6,11 @@ import Sidebar from '../../src/renderer/components/layout/Sidebar'
 
 const noop = () => {}
 export const useUIStore = create(set => ({
-  uiScalePercent: 100, activeView: 'eq', trackDrag: null,
+  uiScalePercent: 100, activeView: 'eq', trackDrag: null, isFullscreen: true,
   setActiveView: activeView => set({ activeView }),
   clearSidebarPlaylistCreateRequest: noop, openCollectionQueueMenu: noop
 }))
+export const buildArtworkProtocolUrl = () => null
 export const useLibraryStore = create(() => ({
   favoriteTrackPaths: [], trackCacheVersion: 0, resolveTrackPaths: () => [],
   clearSelection: noop, getArtwork: async () => null
@@ -26,6 +27,21 @@ export const usePlaylistStore = create(() => ({
 export const useGraphStore = create(() => ({ enabled: false, openFullMap: noop }))
 export const useListeningStatsStore = create(() => ({ enabled: false }))
 export const useVisualizerSettingsStore = create(() => ({ lineColor: '#38bdf8', isRunning: true }))
+export const usePlayerStore = create(() => ({ playbackState: 'playing' }))
+export const useAudioSettingsStore = create(() => ({ playbackOutputMode: 'standard', disableStandardAnalysisGraphDev: false }))
+
+// Feed the real fullscreen native addon deterministic PCM, independently of the EQ fixture.
+const samples = Float32Array.from({ length: 4096 }, (_, i) =>
+  0.1 * Math.sin(2 * Math.PI * i / 128) + 0.05 * Math.sin(2 * Math.PI * i / 32))
+const listeners = new Set()
+const consumers = new Set()
+export const audioEngine = {
+  getSampleRate: () => 48000,
+  setVisualizerConsumerDemand(id, demand) { if (demand.fullscreenSpectrum) consumers.add(id) },
+  clearVisualizerConsumerDemand(id) { consumers.delete(id) },
+  onTrackChange(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+  flushPendingFullscreenSpectrumSamples: () => consumers.size ? [samples] : []
+}
 
 const spectrum = Float32Array.from({ length: 2048 }, (_, i) => -55 + 18 * Math.sin(i / 85))
 export const getEQAnalyzerFrameSnapshot = () => ({
@@ -41,7 +57,9 @@ const useFixtureStore = create(() => ({
   mode: 'eq', band: initialBand, viewWidth: 600, viewHeight: 240
 }))
 window.fixture = {
-  useUIStore, useFixtureStore,
+  useUIStore, useFixtureStore, useVisualizerSettingsStore, usePlayerStore, useAudioSettingsStore,
+  spectrumSubscriptions: () => [consumers.size, listeners.size],
+  changeTrack: () => listeners.forEach(listener => listener()),
   resetBand: type => useFixtureStore.setState({ band: { ...initialBand, type: type ?? 'peaking' } })
 }
 

@@ -689,6 +689,47 @@ Napi::Value SpectrumReset(const Napi::CallbackInfo& info) {
     return info.Env().Undefined();
 }
 
+// ============== Fullscreen ambient spectrum ==============
+
+static Visualizer::AmbientSpectrum& ambientSpectrum() {
+    static Visualizer::AmbientSpectrum analyzer;
+    return analyzer;
+}
+
+Napi::Value AmbientSpectrumPushSamples(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 2 || !info[0].IsTypedArray()
+        || info[0].As<Napi::TypedArray>().TypedArrayType() != napi_float32_array || !info[1].IsNumber()) {
+        Napi::TypeError::New(env, "Expected Float32Array and sample rate").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    const float rate = info[1].As<Napi::Number>().FloatValue();
+    if (!std::isfinite(rate) || rate <= 40.0f) {
+        Napi::RangeError::New(env, "Sample rate must cover the 20 Hz lower bound").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    auto samples = info[0].As<Napi::Float32Array>();
+    ambientSpectrum().pushSamples(samples.Data(), samples.ElementLength(), rate);
+    return env.Undefined();
+}
+
+Napi::Value AmbientSpectrumGetFrame(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    const double width = info.Length() && info[0].IsNumber() ? info[0].As<Napi::Number>().DoubleValue() : 0;
+    if (!(width >= 1 && width <= 65536) || std::floor(width) != width) {
+        Napi::RangeError::New(env, "Expected an integer width between 1 and 65536").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    auto frame = Napi::Float32Array::New(env, static_cast<size_t>(width));
+    ambientSpectrum().getFrame(frame.Data(), frame.ElementLength());
+    return frame;
+}
+
+Napi::Value AmbientSpectrumReset(const Napi::CallbackInfo& info) {
+    ambientSpectrum().reset();
+    return info.Env().Undefined();
+}
+
 // ============== Spectrogram ==============
 
 Napi::Value SpectrogramConfigure(const Napi::CallbackInfo& info) {
@@ -1407,6 +1448,12 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     specExports.Set("getBarFrame", Napi::Function::New(env, SpectrumGetBarFrame));
     specExports.Set("reset", Napi::Function::New(env, SpectrumReset));
     exports.Set("spectrum", specExports);
+
+    Napi::Object ambientExports = Napi::Object::New(env);
+    ambientExports.Set("pushSamples", Napi::Function::New(env, AmbientSpectrumPushSamples));
+    ambientExports.Set("getFrame", Napi::Function::New(env, AmbientSpectrumGetFrame));
+    ambientExports.Set("reset", Napi::Function::New(env, AmbientSpectrumReset));
+    exports.Set("ambientSpectrum", ambientExports);
 
     // Spectrogram
     Napi::Object spectrogramExports = Napi::Object::New(env);

@@ -1,20 +1,16 @@
-import { useEffect, useLayoutEffect, useRef, useCallback } from 'react'
+import { useLayoutEffect, useRef, useSyncExternalStore } from 'react'
+import { audioEngine } from '../../audio/AudioEngine'
+import { ambientSpectrum } from '../../audio/native/index'
+import { createMonoChunkMerger } from '../../audio/visualizerSampleQueue'
+import { FrameScheduler } from '../../audio/visualizers/frameScheduler'
+import { useAudioSettingsStore } from '../../stores/audioSettingsStore'
+import { usePlayerStore } from '../../stores/playerStore'
 import { useVisualizerSettingsStore } from '../../stores/visualizerSettingsStore'
 import { useUIStore } from '../../stores/uiStore'
 import { measureCanvasResizeState } from '../../utils/canvasSizing'
+import { colorWithAlpha } from '../visualizers/ambientSpectrumMath'
 import {
-  getEQAnalyzerFrameSnapshot,
-  subscribeToEQAnalyzerFrames,
-} from '../../audio/eqAnalyzerFrameSource'
-import {
-  AMBIENT_SPECTRUM_MAX_FREQ,
-  AMBIENT_SPECTRUM_MIN_FREQ,
-  applyTilt,
-  colorWithAlpha,
-  frequencyAtX,
-  tiltOffsetAtFrequency
-} from '../visualizers/ambientSpectrumMath'
-import {
+  isSameFullscreenAmbientCanvasSize,
   resolveFullscreenAmbientCanvasSize,
   type FullscreenAmbientCanvasSize
 } from '../../utils/fullscreenAmbientCanvas'
@@ -24,182 +20,139 @@ export interface FullscreenAmbientSpectrumProps {
   opacityIntent?: 'subtle' | 'soft'
 }
 
+const CONSUMER_ID = 'fullscreen-ambient-spectrum'
+
+function subscribeToVisibility(listener: () => void): () => void {
+  document.addEventListener('visibilitychange', listener)
+  return () => document.removeEventListener('visibilitychange', listener)
+}
+
+function drawCurve(ctx: CanvasRenderingContext2D, levels: Float32Array, height: number): void {
+  ctx.beginPath()
+  ctx.moveTo(0, (1 - levels[0]) * height)
+  for (let x = 1; x < levels.length; x++) {
+    ctx.lineTo(x, (1 - levels[x]) * height)
+  }
+}
+
 export default function FullscreenAmbientSpectrum({
   className = '',
   opacityIntent = 'subtle'
 }: FullscreenAmbientSpectrumProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const smoothedDataRef = useRef<Float32Array<ArrayBuffer> | null>(null)
-  const canvasSizeRef = useRef<FullscreenAmbientCanvasSize | null>(null)
+  const paintRef = useRef<(() => void) | null>(null)
+  const hasSamples = useRef(false)
 
   const lineColor = useVisualizerSettingsStore((s) => s.lineColor)
   const isRunning = useVisualizerSettingsStore((s) => s.isRunning)
   const uiScalePercent = useUIStore((s) => s.uiScalePercent)
+  const isFullscreen = useUIStore((s) => s.isFullscreen)
+  const visible = useSyncExternalStore(subscribeToVisibility, () => document.visibilityState !== 'hidden')
+  const isPlaying = usePlayerStore((s) => s.playbackState === 'playing')
+  const mode = useAudioSettingsStore((s) => s.playbackOutputMode)
+  const bypassAnalysis = useAudioSettingsStore((s) => s.disableStandardAnalysisGraphDev)
+  const active = visible && isFullscreen && isRunning && isPlaying && !(mode === 'standard' && bypassAnalysis)
 
-  const resizeCanvas = useCallback(() => {
+  // Resizing and recoloring can repaint the latest frame without advancing DSP.
+  useLayoutEffect(() => {
     const canvas = canvasRef.current
     const container = containerRef.current
-    if (!canvas || !container) return
+    const ctx = canvas?.getContext('2d')
+    if (!canvas || !container || !ctx) return
 
-    const measured = measureCanvasResizeState(container)
-    const nextSize = resolveFullscreenAmbientCanvasSize(
-      measured.cssWidth,
-      measured.cssHeight,
-      measured.dpr
-    )
+    const accent = window.getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || lineColor
+    const soft = opacityIntent === 'soft'
+    let size: FullscreenAmbientCanvasSize | null = null
+    const resize = () => {
+      const measured = measureCanvasResizeState(container)
+      const next = resolveFullscreenAmbientCanvasSize(measured.cssWidth, measured.cssHeight, measured.dpr)
+      if (size && isSameFullscreenAmbientCanvasSize(size, next)) return
+      size = next
+      const { cssWidth: width, cssHeight: height } = next
+      canvas.style.width = `${width}px`
+      canvas.style.height = `${height}px`
+      if (canvas.width !== next.pixelWidth) canvas.width = next.pixelWidth
+      if (canvas.height !== next.pixelHeight) canvas.height = next.pixelHeight
+      ctx.setTransform(next.dpr, 0, 0, next.dpr, 0, 0)
 
-    canvas.style.width = `${nextSize.cssWidth}px`
-    canvas.style.height = `${nextSize.cssHeight}px`
-    if (canvas.width !== nextSize.pixelWidth || canvas.height !== nextSize.pixelHeight) {
-      canvas.width = nextSize.pixelWidth
-      canvas.height = nextSize.pixelHeight
+      const gradient = ctx.createLinearGradient(0, height, 0, 0)
+      gradient.addColorStop(0, colorWithAlpha(lineColor, 0, accent))
+      gradient.addColorStop(0.45, colorWithAlpha(lineColor, soft ? 0.08 : 0.05, accent))
+      gradient.addColorStop(1, colorWithAlpha(lineColor, soft ? 0.17 : 0.12, accent))
+      ctx.fillStyle = gradient
+      ctx.strokeStyle = colorWithAlpha(lineColor, soft ? 0.56 : 0.46, accent)
+      ctx.lineWidth = 1.8
+      ctx.lineJoin = 'round'
+      ctx.lineCap = 'round'
+
+      paintRef.current = () => {
+        ctx.clearRect(0, 0, width, height)
+        if (!hasSamples.current || !ambientSpectrum || width < 2 || width > 65536) return
+        const levels = ambientSpectrum.getFrame(width)
+        drawCurve(ctx, levels, height)
+        ctx.lineTo(width, height)
+        ctx.lineTo(0, height)
+        ctx.closePath()
+        ctx.fill()
+        drawCurve(ctx, levels, height)
+        ctx.stroke()
+      }
+      paintRef.current()
     }
 
-    const ctx = canvas.getContext('2d')
-    if (ctx) {
-      ctx.setTransform(nextSize.dpr, 0, 0, nextSize.dpr, 0, 0)
-    }
-    canvasSizeRef.current = nextSize
-  }, [])
-
-  useEffect(() => {
-    resizeCanvas()
-
-    const observer = new ResizeObserver(() => resizeCanvas())
-    if (containerRef.current) observer.observe(containerRef.current)
-
-    window.addEventListener('resize', resizeCanvas)
+    resize()
+    const observer = new ResizeObserver(resize)
+    observer.observe(container)
+    window.addEventListener('resize', resize)
     return () => {
       observer.disconnect()
-      window.removeEventListener('resize', resizeCanvas)
-      const canvas = canvasRef.current
+      window.removeEventListener('resize', resize)
+      paintRef.current = null
+    }
+  }, [lineColor, opacityIntent, uiScalePercent])
+
+  useLayoutEffect(() => {
+    const analyzer = ambientSpectrum
+    if (!active || !analyzer || !paintRef.current) return
+    const merge = createMonoChunkMerger()
+    const reset = () => {
+      analyzer.reset()
+      hasSamples.current = false
+      paintRef.current?.()
+    }
+
+    audioEngine.setVisualizerConsumerDemand(CONSUMER_ID, { fullscreenSpectrum: true })
+    const offTrack = audioEngine.onTrackChange(reset)
+    const offFrame = new FrameScheduler().subscribe(() => {
+      const chunks = audioEngine.flushPendingFullscreenSpectrumSamples()
+      if (!chunks.length) return
+      const sampleRate = audioEngine.getSampleRate()
+      if (!Number.isFinite(sampleRate) || sampleRate <= 40) {
+        if (hasSamples.current) reset()
+        return
+      }
+      analyzer.pushSamples(merge(chunks), sampleRate)
+      hasSamples.current = true
+      paintRef.current?.()
+    })
+    return () => {
+      offFrame()
+      offTrack()
+      audioEngine.clearVisualizerConsumerDemand(CONSUMER_ID)
+      reset()
+    }
+  }, [active, mode])
+
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current
+    return () => {
       if (canvas) {
         canvas.width = 0
         canvas.height = 0
       }
-      smoothedDataRef.current = null
-      canvasSizeRef.current = null
     }
-  }, [resizeCanvas])
-
-  const renderFrame = useCallback(() => {
-    const canvas = canvasRef.current
-    if (!canvas) return
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-    const runtimeAccent = window.getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()
-      || lineColor
-
-    const lineAlpha = opacityIntent === 'soft' ? 0.56 : 0.46
-    const fillTopAlpha = opacityIntent === 'soft' ? 0.17 : 0.12
-    const fillMidAlpha = opacityIntent === 'soft' ? 0.08 : 0.05
-
-    const { cssWidth: width, cssHeight: height } = canvasSizeRef.current ?? { cssWidth: 0, cssHeight: 0 }
-    if (width <= 0 || height <= 0) {
-      return
-    }
-
-    ctx.clearRect(0, 0, width, height)
-
-    const snapshot = getEQAnalyzerFrameSnapshot()
-    const frequencyData = snapshot.data
-    if (!isRunning || !snapshot.available || !frequencyData || frequencyData.length === 0) {
-      return
-    }
-
-    const binCount = frequencyData.length
-    if (!smoothedDataRef.current || smoothedDataRef.current.length !== binCount) {
-      smoothedDataRef.current = new Float32Array(
-        new ArrayBuffer(binCount * Float32Array.BYTES_PER_ELEMENT)
-      )
-    }
-    const smoothedFrequencyData = smoothedDataRef.current
-
-    for (let i = 0; i < binCount; i++) {
-      smoothedFrequencyData[i] = smoothedFrequencyData[i] * 0.92 + frequencyData[i] * 0.08
-    }
-
-    const nyquist = snapshot.sampleRate / 2
-    const binWidth = nyquist / binCount
-    const maxDisplayFreq = Math.max(AMBIENT_SPECTRUM_MIN_FREQ + 1, Math.min(AMBIENT_SPECTRUM_MAX_FREQ, nyquist))
-    const minTiltOffset = tiltOffsetAtFrequency(AMBIENT_SPECTRUM_MIN_FREQ)
-    const maxTiltOffset = tiltOffsetAtFrequency(maxDisplayFreq)
-    const minDb = snapshot.minDecibels + Math.min(minTiltOffset, maxTiltOffset)
-    const maxDb = snapshot.maxDecibels + Math.max(minTiltOffset, maxTiltOffset)
-
-    const points: Array<{ x: number; y: number }> = []
-    const numPoints = Math.max(2, Math.floor(width))
-
-    for (let i = 0; i < numPoints; i++) {
-      const x = i
-      const freq = Math.max(
-        AMBIENT_SPECTRUM_MIN_FREQ,
-        frequencyAtX(x, width, AMBIENT_SPECTRUM_MIN_FREQ, maxDisplayFreq)
-      )
-      const bin = freq / binWidth
-      const low = Math.floor(bin)
-      const high = Math.min(low + 1, binCount - 1)
-      const frac = bin - low
-
-      const dbLow = smoothedFrequencyData[low] ?? -95
-      const dbHigh = smoothedFrequencyData[high] ?? -95
-      const db = dbLow + (dbHigh - dbLow) * frac
-      const tiltedDb = applyTilt(db, freq)
-
-      const clampedDb = Math.max(minDb, Math.min(maxDb, tiltedDb))
-      const normalized = (clampedDb - minDb) / (maxDb - minDb)
-      const shaped = Math.pow(Math.max(0, Math.min(1, normalized)), 0.86)
-      const y = height - shaped * height
-      points.push({ x, y })
-    }
-
-    if (points.length < 2) {
-      return
-    }
-
-    ctx.beginPath()
-    ctx.moveTo(points[0].x, points[0].y)
-    for (let i = 1; i < points.length; i++) {
-      ctx.lineTo(points[i].x, points[i].y)
-    }
-    ctx.lineTo(width, height)
-    ctx.lineTo(0, height)
-    ctx.closePath()
-
-    const gradient = ctx.createLinearGradient(0, height, 0, 0)
-    gradient.addColorStop(0, colorWithAlpha(lineColor, 0, runtimeAccent))
-    gradient.addColorStop(0.45, colorWithAlpha(lineColor, fillMidAlpha, runtimeAccent))
-    gradient.addColorStop(1, colorWithAlpha(lineColor, fillTopAlpha, runtimeAccent))
-    ctx.fillStyle = gradient
-    ctx.fill()
-
-    ctx.beginPath()
-    ctx.moveTo(points[0].x, points[0].y)
-    for (let i = 1; i < points.length; i++) {
-      ctx.lineTo(points[i].x, points[i].y)
-    }
-    ctx.strokeStyle = colorWithAlpha(lineColor, lineAlpha, runtimeAccent)
-    ctx.lineWidth = 1.8
-    ctx.lineJoin = 'round'
-    ctx.lineCap = 'round'
-    ctx.stroke()
-  }, [isRunning, lineColor, opacityIntent])
-
-  useLayoutEffect(() => {
-    resizeCanvas()
-    renderFrame()
-  }, [resizeCanvas, renderFrame, uiScalePercent])
-
-  useEffect(() => {
-    renderFrame()
-    const unsubscribe = subscribeToEQAnalyzerFrames(() => {
-      renderFrame()
-    })
-    return () => {
-      unsubscribe()
-    }
-  }, [renderFrame])
+  }, [])
 
   return (
     <div

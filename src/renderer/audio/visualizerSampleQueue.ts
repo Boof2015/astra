@@ -55,6 +55,23 @@ export const createMonoSampleQueue = () => new VisualizerSampleQueue<Float32Arra
   (chunk, skip) => chunk.subarray(skip),
 )
 
+/** Merge worklet chunks for one native call per frame. Consume the result before the next call. */
+export function createMonoChunkMerger() {
+  let scratch = new Float32Array(0)
+  return (chunks: Float32Array[]): Float32Array => {
+    if (chunks.length === 1) return chunks[0]
+    let length = 0
+    for (const chunk of chunks) length += chunk.length
+    if (scratch.length < length) scratch = new Float32Array(length)
+    let offset = 0
+    for (const chunk of chunks) {
+      scratch.set(chunk, offset)
+      offset += chunk.length
+    }
+    return scratch.length === length ? scratch : scratch.subarray(0, length)
+  }
+}
+
 export const createStereoSampleQueue = () => new VisualizerSampleQueue<{ left: Float32Array; right: Float32Array }>(
   (chunk) => Math.min(chunk.left.length, chunk.right.length),
   (chunk, skip) => ({ left: chunk.left.subarray(skip), right: chunk.right.subarray(skip) }),

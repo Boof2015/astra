@@ -15,6 +15,11 @@ usable and Astra now shows a *"Native DSP unavailable"* notice in their place:
 - Spectrogram
 - LUFS meter
 
+The fullscreen backdrop uses the addon's separate `ambientSpectrum` analyser. It follows the
+regular spectrum's source feed in Standard, Exclusive, and Bit-Perfect modes. The EQ overlay
+keeps its post-EQ analyser. If the addon is missing or predates `ambientSpectrum`, the fullscreen
+player leaves the backdrop curve hidden. Rebuild the addon when updating from an older checkout.
+
 The remaining scopes have JavaScript fallbacks and keep working (at reduced quality) even when the
 addon is missing:
 
